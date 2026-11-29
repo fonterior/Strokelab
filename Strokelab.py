@@ -388,28 +388,30 @@ class FontStore:
 @dataclass
 class Params:
     smooth_deg: float = 45.0  # узел с изломом не больше этого угла считается гладким
-    flat_tol: float = 4.0  # кривая, отклоняющаяся от хорды не больше, считается прямой (ед. шрифта)
+    flat_tol: float = 2.0  # кривая, отклоняющаяся от хорды не больше, считается прямой (ед. шрифта)
     split_extrema: bool = False  # резать кривые в экстремумах
     split_inflections: bool = False  # резать кривые в точках перегиба
     remove_overlaps: bool = True  # удалять наложения контуров (нужен skia-pathops)
     max_dev: float = 22.0  # макс. отклонение нормалей двух сторон штриха, градусы
     disc_slack: float = 1.0  # строгость проверки пустого круга (0.5 мягко .. 1.0 строго)
-    merge_deg: float = 45.0  # допуск угла при склейке осей-дуг, градусы
-    line_merge_deg: float = 5.0  # допуск угла при склейке осей-прямых, градусы (меньше, иначе ветвь Y слипается со стойкой)
-    gap_factor: float = 0.5  # макс. разрыв при склейке, в толщинах штриха
+    merge_deg: float = 22.0  # допуск угла при склейке осей-дуг, градусы
+    line_merge_deg: float = 4.0  # допуск угла при склейке осей-прямых, градусы (меньше, иначе ветвь Y слипается со стойкой)
+    gap_factor: float = 6.0  # макс. разрыв при склейке, в толщинах штриха
     blob_ratio: float = 0.5  # штрих короче этого числа толщин считается пятном (0: не применять)
     allow_mixed: bool = True  # разрешить пары «прямая + дуга» (по умолчанию такие пары считаются ошибочными)
     dot_ratio: float = 1.5  # отдельная деталь не крупнее этого числа толщин: точка (i, j, двоеточие); 0: не искать
     smooth_joints: bool = True  # сглаживать стыки кусков оси (усы на одной прямой с узлом)
-    snap_deg: float = 25.0  # касательная в стыке ближе этого угла к горизонтали или вертикали: точно по ней
+    snap_deg: float = 15.0  # касательная в стыке ближе этого угла к горизонтали или вертикали: точно по ней
     join_axes: bool = True  # соединять оси штрихов в общую ось
-    ext_factor: float = 1.2  # макс. продление оси к стыку, в толщинах штриха
-    min_support: int = 2  # сколько вогнутых углов контура должно быть рядом со стыком
+    ext_factor: float = 0.7  # макс. продление оси к стыку, в толщинах штриха
+    min_support: int = 1  # сколько вогнутых углов контура должно быть рядом со стыком
     term_factor: float = 0.5  # конец штриха, перед которым торец ближе этой доли толщины, считается торцом
-    cap_factor: float = 5.0  # свободный конец достраивается до видимого торца, если он ближе (в толщинах); 0: не достраивать
+    cap_factor: float = 2.0  # свободный конец достраивается до видимого торца, если он ближе (в толщинах); 0: не достраивать
     thin_ratio: float = 0.4  # толщина предсказываемого тонкого начертания: доля от исходной
     arm_continue: bool = True  # чаша b, d, p, q: от вершины чаши ось идёт одной дугой окружности и садится на ось стойки под углом arm_angle
-    arm_angle: float = 38.0  # угол входа этой дуги в ось стойки, градусы (меньше: положе и ниже в стойке, больше: круче и выше)
+    arm_angle: float = 15.0  # угол входа этой дуги в ось стойки, градусы (меньше: положе и ниже в стойке, больше: круче и выше)
+    through_gap: float = 4.5  # концы разных штрихов, смотрящие друг на друга, соединяются плавной связкой через зону пересечения (X); макс. разрыв в толщинах, 0: выключено
+    through_deg: float = 20.0  # макс. угол между направлением конца и линией к противоположному концу, градусы
     medial_joints: bool = True  # стыки дуг: ось ведётся по настоящей середине контура (круг, касающийся двух сторон), а не по шаблонной кривой
 
 
@@ -1855,6 +1857,27 @@ def _fit_path(pts: List[Pt], t_start: Optional[Pt], t_end: Optional[Pt], tol: fl
     return out
 
 
+def _resample_open(pts: List[Pt], n: int) -> List[Pt]:
+    """n+1 точек, равномерно по длине вдоль открытой ломаной (концы сохраняются)."""
+    cum = [0.0]
+    for a_, b_ in zip(pts, pts[1:]):
+        cum.append(cum[-1] + dist(a_, b_))
+    L = cum[-1]
+    if L < 1e-9:
+        return [pts[0]] * (n + 1)
+    out: List[Pt] = []
+    j = 0
+    for i in range(n + 1):
+        s = L * i / n
+        while j < len(pts) - 2 and cum[j + 1] < s:
+            j += 1
+        seg = cum[j + 1] - cum[j]
+        f = 0.0 if seg < 1e-9 else (s - cum[j]) / seg
+        out.append((pts[j][0] + (pts[j + 1][0] - pts[j][0]) * f, pts[j][1] + (pts[j + 1][1] - pts[j][1]) * f))
+    out[0], out[-1] = pts[0], pts[-1]
+    return out
+
+
 def _arc_cubics(C: Pt, rho: float, P: Pt, t: Pt, sigma: int, theta: float) -> List[Cubic]:
     """Дуга окружности (центр C, радиус rho) от точки P с касательной t, поворот на theta (sigma=+-1: сторона)."""
     n = max(1, int(math.ceil(theta / (math.pi / 2) - 1e-9)))
@@ -2403,6 +2426,153 @@ class _Connector:
                 e.s.axis.insert(0, _reverse_cubic(c))
                 e.s.tags.insert(0, link.tag)
 
+
+    # --- сквозное соединение концов, смотрящих друг на друга ------------------------------
+    @staticmethod
+    def _bend_energy(pts: List[Pt]) -> float:
+        """Изгибная энергия ломаной: сумма квадратов поворота на единицу длины (меньше: плавнее)."""
+        e = 0.0
+        for i in range(1, len(pts) - 1):
+            a, b = vsub(pts[i], pts[i - 1]), vsub(pts[i + 1], pts[i])
+            la, lb = math.hypot(a[0], a[1]), math.hypot(b[0], b[1])
+            if la < 1e-9 or lb < 1e-9:
+                continue
+            th = math.atan2(vcross(a, b), vdot(a, b))
+            e += th * th / (0.5 * (la + lb))
+        return e
+
+    def _fair_hermite(self, P0: Pt, t0: Pt, P1: Pt, t1: Pt) -> Cubic:
+        """Кубика от P0 (касательная t0) до P1 (касательная t1 вперёд) с самой плавной длиной «усов»."""
+        D = dist(P0, P1)
+        chord = vunit(vsub(P1, P0)) or t0
+        best = None
+        for k1 in (0.25, 0.33, 0.42, 0.52, 0.62):
+            for k2 in (0.25, 0.33, 0.42, 0.52, 0.62):
+                c = (P0, (P0[0] + t0[0] * D * k1, P0[1] + t0[1] * D * k1),
+                     (P1[0] - t1[0] * D * k2, P1[1] - t1[1] * D * k2), P1)
+                pts = flatten(c, 24)
+                if any(vdot(vsub(pts[i + 1], pts[i]), chord) <= 0.0 for i in range(len(pts) - 1)):
+                    continue  # петля или откат назад
+                en = self._bend_energy(pts)
+                if best is None or en < best[0]:
+                    best = (en, c)
+        if best is None:
+            return line_cubic(P0, P1)
+        return best[1]
+
+    def through_link(self, e1: "End", e2: "End") -> Optional[_Link]:
+        key = ("thru", id(e1), id(e2))
+        if key not in self._memo:
+            self._memo[key] = self._through_link(e1, e2)
+        return self._memo[key]
+
+    def _through_link(self, e1: "End", e2: "End") -> Optional[_Link]:
+        """Плавная связка между двумя концами: самая плавная кубика Эрмита, затем подправка по
+        середине контура там, где контур есть с обеих сторон (ось идёт между контурами, а не поверх)."""
+        P0, P1 = e1.pos, e2.pos
+        t0, t1 = e1.t, (-e2.t[0], -e2.t[1])
+        wm = max(e1.w, e2.w)
+        cub = self._fair_hermite(P0, t0, P1, t1)
+        pts = flatten(cub, 40)
+        if not all(self.inside(q) for q in pts[1:-1]):
+            return None
+        cubics = [cub]
+        refined = self._refine_link(pts, t0, t1, wm)
+        if refined is not None:
+            cubics = refined
+        samples = [q for c in cubics for q in flatten(c, 20)]
+        tot = max(1e-9, sum(dist(a_, b_) for a_, b_ in zip(samples, samples[1:])))
+        run_ = 0.0
+        prof = []
+        for a_, b_ in zip(samples, samples[1:]):
+            run_ += dist(a_, b_)
+            prof.append((b_, e1.w + (e2.w - e1.w) * run_ / tot))
+        return _Link(cubics, "mid", prof[::2], how="through")
+
+    def merge_link(self, e: "End", X: Pt, s2: "Stroke") -> Optional[_Link]:
+        """Дуга e входит в ось цели s2 по её касательной, самой плавной кубикой (развилка Y, как у буквы y).
+        Не подходит, если дуга приходит к цели почти поперёк (больше 70 градусов к её оси)."""
+        key = ("merge", id(e), id(s2))
+        if key in self._memo:
+            return self._memo[key]
+        res = None
+        poly = self.polys[id(s2)]
+        best = None
+        for a_, b_ in zip(poly, poly[1:]):
+            q = _nearest_on_segment(X, a_, b_)
+            d = dist(q, X)
+            if best is None or d < best[0]:
+                best = (d, vunit(vsub(b_, a_)))
+        P0 = e.pos
+        chord = vunit(vsub(X, P0))
+        if best is not None and best[1] is not None and chord is not None and dist(P0, X) > 0.3 * e.w:
+            u = best[1]
+            tX = u if vdot(u, chord) >= 0 else (-u[0], -u[1])
+            if abs(angle_deg(e.t, tX)) <= 70.0 and abs(angle_deg(e.t, chord)) <= 60.0:
+                cub = self._fair_hermite(P0, e.t, X, tX)
+                pts = flatten(cub, 30)
+                if all(self.inside(q) for q in pts[1:-1]):
+                    w2 = _width_at(s2, X)
+                    prof = [(q, e.w + (w2 - e.w) * i / (len(pts) - 1)) for i, q in enumerate(pts)][::2]
+                    res = _Link([cub], "ext", prof, how="merge")
+        self._memo[key] = res
+        return res
+
+    def smooth_link(self, link: _Link, e: "End") -> _Link:
+        """Связка, построенная шаблонным способом (дуга по касательной, середина прохода), подправляется
+        по контуру: ось идёт между контурами, а не поверх шаблона. Принимается, только если стала плавнее."""
+        pts = [q for c in link.cubics for q in flatten(c, 24)]
+        if len(pts) < 8 or dist(pts[0], pts[-1]) < 0.8 * e.w * 0.5:
+            return link
+        cubics = self._refine_link(pts, e.t, None, e.w, strict=True)
+        if cubics is None:
+            return link
+        return _Link(cubics, link.tag, link.prof, link.cut, link.how)
+
+    def _refine_link(self, pts: List[Pt], t0: Pt, t1: Optional[Pt], wm: float, strict: bool = False) -> Optional[List[Cubic]]:
+        h = max(2.0, 0.06 * wm)
+        # равномерная выборка вдоль связки
+        L = sum(dist(a_, b_) for a_, b_ in zip(pts, pts[1:]))
+        n = max(8, int(L / h))
+        pol = _resample_open(pts, n)
+        cap = 1.7 * wm
+        delta: List[Pt] = [(0.0, 0.0)] * len(pol)
+        ok = 0
+        for i in range(1, len(pol) - 1):
+            tl = vunit(vsub(pol[i + 1], pol[i - 1]))
+            if tl is None:
+                continue
+            s = self._snap(pol[i], tl, cap, iters=6)
+            if s is None:
+                continue
+            d = vsub(s[0], pol[i])
+            if math.hypot(d[0], d[1]) <= 0.18 * wm:
+                delta[i] = d
+                ok += 1
+        if ok < 0.6 * (len(pol) - 2):
+            return None  # контур вдоль связки есть не везде: остаётся самая плавная кубика
+        for _ in range(3):  # сглаживание поправок вдоль связки
+            delta = [delta[0]] + [((delta[i - 1][0] + 2 * delta[i][0] + delta[i + 1][0]) / 4.0,
+                                   (delta[i - 1][1] + 2 * delta[i][1] + delta[i + 1][1]) / 4.0)
+                                  for i in range(1, len(delta) - 1)] + [delta[-1]]
+        m = len(pol) - 1
+        new: List[Pt] = []
+        for i, q in enumerate(pol):
+            s_ = i / m
+            wgt = min(1.0, s_ / 0.25, (1.0 - s_) / 0.25)  # у концов поправка гаснет: положение и касательная целы
+            wgt = wgt * wgt * (3.0 - 2.0 * wgt)
+            new.append((q[0] + delta[i][0] * wgt, q[1] + delta[i][1] * wgt))
+        cubics = _fit_path(new, t0, t1, max(0.35, 0.0005 * self.upm))
+        if not cubics:
+            return None
+        smp = [q for c in cubics for q in flatten(c, 16)]
+        if not all(self.inside(q) for q in smp[1:-1]):
+            return None
+        lim = 1.0 if strict else 2.0
+        if self._bend_energy(smp) > lim * self._bend_energy(pts) + 1e-4:
+            return None  # подправка сделала ось менее плавной
+        return cubics
+
     def remaining(self, e: End) -> float:
         """Сколько самой длинной стороны штриха осталось за концом оси. Если ребро-сторона идёт
         дальше конца оси (стойка b, d, p, q ниже чаши), штрих идёт дальше, и угол L с ним
@@ -2617,9 +2787,24 @@ class _Connector:
                 wm = max(e1.w, e2.w)
                 g = vsub(e2.pos, e1.pos)
                 ang = abs(angle_deg(e1.t, (-e2.t[0], -e2.t[1])))
+                near_g1 = False
                 if ang <= self.G1_DEG:
                     along, perp = vdot(g, e1.t), abs(vcross(g, e1.t))
-                    if -0.3 * wm <= along <= prm.ext_factor * wm and perp <= 0.4 * wm:
+                    near_g1 = -0.3 * wm <= along <= prm.ext_factor * wm and perp <= 0.4 * wm
+                if prm.through_gap > 0.0 and not near_g1:
+                    # концы смотрят друг на друга: оси соединяются продлением дальних концов, а не углом ближних
+                    D = math.hypot(g[0], g[1])
+                    if 0.25 * wm < D <= prm.through_gap * wm:
+                        cdir = (g[0] / D, g[1] / D)
+                        a1 = abs(angle_deg(e1.t, cdir))
+                        a2 = abs(angle_deg(e2.t, (-cdir[0], -cdir[1])))
+                        if a1 <= prm.through_deg and a2 <= prm.through_deg:
+                            # F идёт раньше T и L; среди F первым берётся ближайший, лучше всего соосный партнёр
+                            cands.append(("F", -10.0 + (a1 + a2) / prm.through_deg + 0.5 * D / wm, e1, e2,
+                                          lerp(e1.pos, e2.pos, 0.5), None, wm, 1.0))
+                if ang <= self.G1_DEG:
+                    if near_g1:
+                        along, perp = vdot(g, e1.t), abs(vcross(g, e1.t))
                         cands.append(("G1", (abs(along) + perp) / wm, e1, e2, lerp(e1.pos, e2.pos, 0.5), None, wm, 1.0))
                     continue
                 cr = vcross(e1.t, e2.t)
@@ -2633,6 +2818,29 @@ class _Connector:
                     continue
                 X = (e1.pos[0] + e1.t[0] * s1, e1.pos[1] + e1.t[1] * s1)
                 cands.append(("L", max(s1, 0) / e1.w + max(s2, 0) / e2.w, e1, e2, X, None, wm, abs(cr)))
+        # F не отбирает концы у гладкого продолжения G1 (очень близкие соосные концы)
+        g1_ends = {id(c[2]) for c in cands if c[0] == "G1"} | {id(c[3]) for c in cands if c[0] == "G1"}
+        cands = [c for c in cands if not (c[0] == "F" and (id(c[2]) in g1_ends or id(c[3]) in g1_ends))]
+        # сквозная связка нужна только в X: у пары должна быть вторая пара, чья линия её пересекает
+        # (иначе это обычный стык арки со стойкой или развилка Y, их строят прежние способы)
+        fs = [c for c in cands if c[0] == "F"]
+
+        def crosses(c1, c2) -> bool:
+            if len({id(c1[2]), id(c1[3]), id(c2[2]), id(c2[3])}) < 4:
+                return False
+            p, r = c1[2].pos, vsub(c1[3].pos, c1[2].pos)
+            q, s = c2[2].pos, vsub(c2[3].pos, c2[2].pos)
+            den = vcross(r, s)
+            if abs(den) < 1e-9:
+                return False
+            qp = vsub(q, p)
+            t_ = vcross(qp, s) / den
+            u_ = vcross(qp, r) / den
+            return 0.05 < t_ < 0.95 and 0.05 < u_ < 0.95
+
+        pairs = [c for c in cands if c[0] in ("F", "G1")]  # партнёром по X может быть и гладкое продолжение G1
+        keep = {id(c) for c in fs if any(crosses(c, d) for d in pairs if d is not c)}
+        cands = [c for c in cands if c[0] != "F" or id(c) in keep]
         cands.sort(key=lambda c: c[1])
         return cands
 
@@ -2647,7 +2855,12 @@ class _Connector:
                 continue
             sup = self.support(X, e1.w, wm if e2 is None else e2.w, sin_t)
             path: Optional[_Link] = None
-            if kind in ("L", "G1") and prm.medial_joints and e2 is not None \
+            if kind == "F":
+                path = self.through_link(e1, e2)
+                if path is None:
+                    continue
+                kind, X = "G1", lerp(e1.pos, e2.pos, 0.5)
+            elif kind in ("L", "G1") and prm.medial_joints and e2 is not None \
                     and e1.s.kind == "arc" and e2.s.kind == "arc" \
                     and not self._fork_partner(e1, e2, X, ends):
                 # две дуги одной чаши, разорванные у узла контура: ось по середине контура вместо «уса»
@@ -2671,6 +2884,8 @@ class _Connector:
                     cub = self.tangent_merge(e1, s2)
                     path = _Link([cub]) if cub is not None else None
                 if path is None and curved_join:
+                    path = self.merge_link(e1, X, s2)  # вход по касательной цели, самая плавная кубика
+                if path is None and curved_join:
                     cub = self.corridor_path(e1, X, s2)
                     path = _Link([cub]) if cub is not None else None
                 if curved_join:
@@ -2678,6 +2893,8 @@ class _Connector:
                     # конец открытым, чем экспортировать геометрически неверное ребро.
                     if path is None:
                         continue
+                    if not path.how:
+                        path = self.smooth_link(path, e1)
                     X = path.end
                 elif not self.seg_inside(e1.pos, X, 3):
                     # Для прямого штриха прямое соединение допустимо только если
@@ -4913,6 +5130,17 @@ class MainWindow(QMainWindow):
             "Запасной способ для дуги, входящей в стойку, и мост между дугами одной чаши у узла контура:\n"
             "ось ведётся по линии, равноудалённой от контура с двух сторон (учитывая вырез между стойкой\n"
             "и чашей). Выключено: прежние шаблонные кривые (дуга по касательной, середина прохода)."))
+        self._add_rows(gj, [
+            ("through_gap", "Сквозное соединение X: макс. разрыв между концами:",
+             "Концы разных штрихов, смотрящие друг на друга почти вдоль соединяющей их линии (петля и диагональ\n"
+             "в &, перекладина через стойку), соединяются плавной связкой: дальние концы продлеваются навстречу,\n"
+             "а не сводятся углом ближних. Оси при этом могут пересекаться, это нормально. 0: выключено.",
+             0.0, 10.0, 0.5, " толщ.", 1),
+            ("through_deg", "Сквозное соединение X: макс. угол конца к линии:",
+             "Насколько конец может отклоняться от линии, соединяющей его с противоположным концом.\n"
+             "Меньше: только почти соосные концы; больше: достаёт и изогнутые связки.",
+             5.0, 40.0, 1.0, "°", 0),
+        ])
         self._add_rows(gj, [
             ("ext_factor", "Допуск на продление оси к стыку:",
              "Сколько непокрытого участка стыка разрешено продлить, в толщинах продлеваемого штриха\n"
