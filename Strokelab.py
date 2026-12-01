@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-StrokeLab, этап 3: общая ось буквы и предсказание тонкого начертания.
+StrokeLab: общая ось буквы и предсказание тонкого начертания.
 
 Разбор по векторным данным шрифта, без растра и без диаграммы Вороного.
 
@@ -396,6 +396,8 @@ class Params:
     disc_slack: float = 1.0  # строгость проверки пустого круга (0.5 мягко .. 1.0 строго)
     merge_deg: float = 22.0  # допуск угла при склейке осей-дуг, градусы
     line_merge_deg: float = 4.0  # допуск угла при склейке осей-прямых, градусы (меньше, иначе ветвь Y слипается со стойкой)
+    node_merge: float = 0.15  # узлы и концы осей, оказавшиеся ближе этого расстояния (в толщинах), сливаются в один узел; 0: выключено
+    line_merge_off: float = 0.2  # допуск бокового смещения при склейке осей-прямых, в толщинах: куски, смещённые больше (ступенька в контуре, стойка Ц над перекладиной и хвост под ней), остаются двумя штрихами
     gap_factor: float = 6.0  # макс. разрыв при склейке, в толщинах штриха
     blob_ratio: float = 0.5  # штрих короче этого числа толщин считается пятном (0: не применять)
     allow_mixed: bool = True  # разрешить пары «прямая + дуга» (по умолчанию такие пары считаются ошибочными)
@@ -409,7 +411,7 @@ class Params:
     cap_factor: float = 2.0  # свободный конец достраивается до видимого торца, если он ближе (в толщинах); 0: не достраивать
     thin_ratio: float = 0.4  # толщина предсказываемого тонкого начертания: доля от исходной
     arm_continue: bool = True  # чаша b, d, p, q: от вершины чаши ось идёт одной дугой окружности и садится на ось стойки под углом arm_angle
-    arm_angle: float = 15.0  # угол входа этой дуги в ось стойки, градусы (меньше: положе и ниже в стойке, больше: круче и выше)
+    arm_angle: float = 13.0  # угол входа этой дуги в ось стойки, градусы (меньше: положе и ниже в стойке, больше: круче и выше)
     through_gap: float = 4.5  # концы разных штрихов, смотрящие друг на друга, соединяются плавной связкой через зону пересечения (X); макс. разрыв в толщинах, 0: выключено
     through_deg: float = 20.0  # макс. угол между направлением конца и линией к противоположному концу, градусы
     medial_joints: bool = True  # стыки дуг: ось ведётся по настоящей середине контура (круг, касающийся двух сторон), а не по шаблонной кривой
@@ -1261,8 +1263,8 @@ class _StrokeFinder:
             ends4 = [P.axis[0], P.axis[3], Q.axis[0], Q.axis[3]]
             f0, f1 = max(((x, y) for x in ends4 for y in ends4), key=lambda xy: dist(xy[0], xy[1]))
             w = vunit(vsub(f1, f0))
-            if not w or any(abs(vcross(vsub(q, f0), w)) > 0.5 * wmax for q in ends4):
-                return False  # объединение не ложится на одну прямую (стороны V, A, M)
+            if not w or any(abs(vcross(vsub(q, f0), w)) > prm.line_merge_off * wmax for q in ends4):
+                return False  # объединение не ложится на одну прямую (стороны V, A, M, ступенька Ц, Щ)
         else:  # дуга с дугой или (allow_stub) дуга с короткой прямой вставкой
             if (P.kind == "line") != (Q.kind == "line") and not allow_stub:
                 return False
@@ -1387,7 +1389,7 @@ class _StrokeFinder:
             if not w:
                 return True
             wm = sum(cand[k].width for k in idxs) / len(idxs)
-            if not all(abs(vcross(vsub(q, f0), w)) <= 0.6 * wm for q in pts):
+            if not all(abs(vcross(vsub(q, f0), w)) <= 1.2 * self.prm.line_merge_off * wm for q in pts):
                 return False
             # и ось каждого достаточно длинного куска смотрит в ту же сторону, что общая прямая
             # (на большом зазоре отклонение в 0.6 толщины почти не видно, а кусок уже повёрнут)
@@ -1968,6 +1970,26 @@ class _Connector:
             return None
         s, e, tb = best
         return s - 1.0, e, tb, e.point(tb)
+
+    def ink_ahead(self, P: Pt, d: Pt, limit: float) -> float:
+        """Сколько материала идёт из точки P вперёд по направлению d (до limit). 0: P вне материала."""
+        step = max(1.5, limit / 60.0)
+        s = 0.0
+        if not self.inside(P):
+            return 0.0
+        while s < limit:
+            s2 = min(limit, s + step)
+            if not self.inside((P[0] + d[0] * s2, P[1] + d[1] * s2)):
+                lo, hi = s, s2
+                for _ in range(8):
+                    mid = 0.5 * (lo + hi)
+                    if self.inside((P[0] + d[0] * mid, P[1] + d[1] * mid)):
+                        lo = mid
+                    else:
+                        hi = mid
+                return 0.5 * (lo + hi)
+            s = s2
+        return limit
 
     def hits(self, o: Pt, d: Pt, limit: float) -> List[float]:
         """Расстояния до последовательных пересечений луча с контуром (до limit)."""
@@ -2754,7 +2776,40 @@ class _Connector:
             e.s.axis.insert(0, line_cubic(X, e.pos))
             e.s.tags.insert(0, tag)
 
-    def candidates(self, ends: List[End]) -> list:
+    def _contour_dist(self, P: Pt, cap: float) -> float:
+        """Расстояние от P до ближайшего ребра контура (не дальше cap)."""
+        best = cap
+        for e in self.a.edges:
+            bb = e.bbox
+            dx = max(bb[0] - P[0], 0.0, P[0] - bb[2])
+            dy = max(bb[1] - P[1], 0.0, P[1] - bb[3])
+            if dx * dx + dy * dy > best * best:
+                continue
+            d, _q = _edge_nearest(e, P)
+            best = min(best, d)
+        return best
+
+    def _corner_ends_here(self, e1: End, e2: End, X: Pt, sin_t: float) -> bool:
+        """Угол L в точке X допустим, только если штрих-прямая в нём действительно кончается.
+        Прямой к прямой почти под прямым углом: внешняя вершина угла (X плюс полтолщины вдоль каждого
+        штриха) лежит на контуре. Иначе (и для угла с дугой): материал за X вдоль прямого штриха идёт не
+        дальше, чем нужно для угла (полтолщины второго штриха, у острого угла больше). Если штрих идёт
+        дальше (перекладина д, Д тянется за стойку), это не угол, а T на сквозной штрих."""
+        lines = [(e, o) for e, o in ((e1, e2), (e2, e1)) if e.s.kind == "line"]
+        if not lines:
+            return True
+        wmax = max(e1.w, e2.w)
+        if e1.s.kind == "line" and e2.s.kind == "line" and sin_t >= 0.85:
+            O = (X[0] + 0.5 * e2.w * e1.t[0] + 0.5 * e1.w * e2.t[0], X[1] + 0.5 * e2.w * e1.t[1] + 0.5 * e1.w * e2.t[1])
+            if self._contour_dist(O, 0.5 * wmax) <= 0.25 * wmax:
+                return True
+        for e, o in lines:
+            exp = 0.5 * o.w / max(sin_t, 0.35)
+            if self.ink_ahead(X, e.t, exp + 0.8 * e.w) > exp + 0.25 * e.w:
+                return False
+        return True
+
+    def candidates(self, ends: List[End], strict_corner: bool = True, allow_beyond: bool = False) -> list:
         """Кандидаты в соединения: (вид, цена, конец1, конец2, точка, штрих-цель, толщина, sin угла)."""
         prm = self.prm
         cands = []
@@ -2765,20 +2820,35 @@ class _Connector:
                     continue
                 best = None
                 poly = self.polys[id(s2)]
-                for a_, b_ in zip(poly, poly[1:]):
+                nseg = len(poly) - 1
+                for k, (a_, b_) in enumerate(zip(poly, poly[1:])):
                     r = _seg_ray(e.pos, e.t, a_, b_)
-                    if r is None or not (0.0 <= r[1] <= 1.0) or r[0] < -0.3 * e.w:
+                    if r is None or r[0] < -0.3 * e.w:
                         continue
+                    if not (0.0 <= r[1] <= 1.0):
+                        # прямая цель чуть короче, чем нужно: T на её продолжение (до 0.35 толщины за концом)
+                        sl = dist(a_, b_)
+                        slack = 0.35 * s2.w_mean / max(sl, 1e-9)
+                        if not (allow_beyond and s2.kind == "line" and sl > 1e-6 and
+                                ((k == nseg - 1 and 1.0 < r[1] <= 1.0 + slack) or (k == 0 and -slack <= r[1] < 0.0))):
+                            continue
+                        beyond = True
+                    else:
+                        beyond = False
                     u = vunit(vsub(b_, a_))
                     sin_t = abs(vcross(e.t, u)) if u else 1.0
                     X = (e.pos[0] + e.t[0] * r[0], e.pos[1] + e.t[1] * r[0])
                     w2 = _width_at(s2, X)
                     # конец штриха упирается в край цели (полтолщины) плюс непокрытый участок стыка
-                    if r[0] <= (0.5 * w2 + prm.ext_factor * e.w) / max(sin_t, 0.5) and (best is None or r[0] < best[0]):
-                        best = (r[0], X, w2, sin_t)
+                    # дуга, идущая к прямой почти вдоль неё (острый угол): продление по касательной даёт длинную
+                    # диагональ, которой в контуре нет; такой T допустим только вплотную к цели
+                    floor = 0.8 if (e.s.kind == "arc" and s2.kind == "line") else 0.5
+                    if r[0] <= (0.5 * w2 + prm.ext_factor * e.w) / max(sin_t, floor) and (best is None or r[0] < best[0]):
+                        best = (r[0], X, w2, sin_t, beyond)
                 if best:
-                    sd, X, w2, sin_t = best
-                    cands.append(("T", max(sd, 0.0) / max(e.w, w2), e, None, X, s2, w2, sin_t))
+                    sd, X, w2, sin_t, beyond = best
+                    # T за концом цели дороже: пусть раньше выбираются гладкое продолжение G1 и обычные стыки
+                    cands.append(("T", max(sd, 0.0) / max(e.w, w2) + (1.0 if beyond else 0.0), e, None, X, s2, w2, sin_t))
         for i in range(len(free)):  # два конца: угол (L) или плавное продолжение (G1)
             for j in range(i + 1, len(free)):
                 e1, e2 = free[i], free[j]
@@ -2817,7 +2887,12 @@ class _Connector:
                 if s1 > (0.5 * e2.w + prm.ext_factor * e1.w) / k or s2 > (0.5 * e1.w + prm.ext_factor * e2.w) / k:
                     continue
                 X = (e1.pos[0] + e1.t[0] * s1, e1.pos[1] + e1.t[1] * s1)
-                cands.append(("L", max(s1, 0) / e1.w + max(s2, 0) / e2.w, e1, e2, X, None, wm, abs(cr)))
+                if strict_corner and (e1.s.kind == "line" or e2.s.kind == "line") \
+                        and not self._corner_ends_here(e1, e2, X, abs(cr)):
+                    continue  # материал идёт за узлом дальше: штрих сквозной, это T, а не угол
+                # острый угол прямой с дугой даёт диагональ, которой в контуре нет: такой L дороже прямого угла
+                pen = 2.5 * (0.6 - abs(cr)) if (e1.s.kind == "line" or e2.s.kind == "line") and abs(cr) < 0.6 else 0.0
+                cands.append(("L", max(s1, 0) / e1.w + max(s2, 0) / e2.w + pen, e1, e2, X, None, wm, abs(cr)))
         # F не отбирает концы у гладкого продолжения G1 (очень близкие соосные концы)
         g1_ends = {id(c[2]) for c in cands if c[0] == "G1"} | {id(c[3]) for c in cands if c[0] == "G1"}
         cands = [c for c in cands if not (c[0] == "F" and (id(c[2]) in g1_ends or id(c[3]) in g1_ends))]
@@ -2897,8 +2972,10 @@ class _Connector:
                         path = self.smooth_link(path, e1)
                     X = path.end
                 elif not self.seg_inside(e1.pos, X, 3):
-                    # Для прямого штриха прямое соединение допустимо только если
-                    # оно лежит в материале; иначе ищем центральную линию прохода.
+                    # Прямой штрих к прямому: если в контуре нет диагоналей, их нет и в оси. Продление идёт
+                    # только вдоль самого штриха; не лежит в материале: конец остаётся свободным.
+                    if e1.s.kind == "line" and s2.kind == "line":
+                        continue
                     cub = self.foot_link(e1, s2) or self.corridor_path(e1, X, s2)
                     if cub is None:
                         continue
@@ -2950,35 +3027,9 @@ class _Connector:
                     break
         return banned
 
-    def run(self):
+    def apply_plan(self, plan: list, ends: List[End]) -> None:
+        """Применяет выбранные соединения: продления осей, мосты, стыки."""
         prm = self.prm
-        self.bridge_gaps()
-        self.polys = {id(s): _axis_poly(s) for s in self.strokes}
-        ends = self.make_ends()
-        for _ in range(2):  # сквозные штрихи: угол L с ними заменяется на T
-            changed = False
-            for c in self.candidates(ends):
-                if c[0] != "L":
-                    continue
-                e1, e2 = c[2], c[3]
-                r1, r2 = self.remaining(e1), self.remaining(e2)
-                t1 = r1 > 1.0 * e2.w + 0.35 * e1.w
-                t2 = r2 > 1.0 * e1.w + 0.35 * e2.w
-                for e, mine, other, rem in ((e1, t1, t2, r1), (e2, t2, t1, r2)):
-                    if mine and not other and not e.terminal and self.through_extend(e, rem):
-                        changed = True
-            if not changed:
-                break
-            self.polys = {id(s): _axis_poly(s) for s in self.strokes}
-        cands = self.candidates(ends)
-        banned: set = set()
-        plan = self.plan(cands, banned, ends)
-        for _ in range(3):
-            more = self.reroute(plan, cands) - banned
-            if not more:
-                break
-            banned |= more
-            plan = self.plan(cands, banned, ends)
         for kind, cost, e1, e2, X, s2, wm, sin_t, sup, path in plan:
             if kind == "G1":
                 if path is not None:  # ось по середине контура между двумя дугами
@@ -3006,9 +3057,10 @@ class _Connector:
                         continue
                     g = vsub(X, e3.pos)
                     along, perp = vdot(g, e3.t), abs(vcross(g, e3.t))
-                    if -0.3 * e3.w <= along <= prm.ext_factor * max(e3.w, e1.w, e2.w) / 0.5 and perp <= 0.4 * e3.w \
+                    # третий конец идёт к узлу строго вдоль своего направления: продление не может быть диагональю
+                    if -0.3 * e3.w <= along <= prm.ext_factor * max(e3.w, e1.w, e2.w) / 0.5 and perp <= max(0.06 * e3.w, 2.0) \
                             and self.seg_inside(e3.pos, X, 3):
-                        self.extend(e3, X)
+                        self.extend(e3, (e3.pos[0] + e3.t[0] * along, e3.pos[1] + e3.t[1] * along))
                         e3.used = True
                         j.strokes.append(e3.s)
                         j.kind = "Y"
@@ -3016,7 +3068,66 @@ class _Connector:
                     self.corners.append((X, e1, e2))
                 self.joints.append(j)
             else:
+                self.stretch_target(s2, X)
                 self.joints.append(Joint("T", X, [e1.s, s2], sup))
+
+    def stretch_target(self, s2: Stroke, X: Pt) -> None:
+        """Точка T лежит за концом прямой цели (до 0.35 толщины): цель достраивается прямо до X."""
+        poly = self.polys[id(s2)]
+        if dist_to_polyline(X, poly) <= 0.5 or s2.kind != "line":
+            return
+        p0, p1 = s2.axis[0][0], s2.axis[-1][3]
+        if dist(X, p1) <= dist(X, p0):
+            s2.axis.append(line_cubic(p1, X))
+            s2.tags.append("ext")
+        else:
+            s2.axis.insert(0, line_cubic(X, p0))
+            s2.tags.insert(0, "ext")
+
+    def run(self):
+        prm = self.prm
+        self.bridge_gaps()
+        self.polys = {id(s): _axis_poly(s) for s in self.strokes}
+        ends = self.make_ends()
+        for _ in range(2):  # сквозные штрихи: угол L с ними заменяется на T
+            changed = False
+            for c in self.candidates(ends, strict_corner=False):  # сквозные штрихи ищем по всем углам
+                if c[0] != "L":
+                    continue
+                e1, e2 = c[2], c[3]
+                r1, r2 = self.remaining(e1), self.remaining(e2)
+                t1 = r1 > 1.0 * e2.w + 0.35 * e1.w
+                t2 = r2 > 1.0 * e1.w + 0.35 * e2.w
+                for e, mine, other, rem in ((e1, t1, t2, r1), (e2, t2, t1, r2)):
+                    if mine and not other and not e.terminal and self.through_extend(e, rem):
+                        changed = True
+            if not changed:
+                break
+            self.polys = {id(s): _axis_poly(s) for s in self.strokes}
+        cands = self.candidates(ends)
+        banned: set = set()
+        plan = self.plan(cands, banned, ends)
+        for _ in range(3):
+            more = self.reroute(plan, cands) - banned
+            if not more:
+                break
+            banned |= more
+            plan = self.plan(cands, banned, ends)
+        self.apply_plan(plan, ends)
+        # второй проход: оси уже продлены (угол L, мост); у оставшихся свободных концов могут появиться
+        # T на продлённую часть (стойка у д садится на перекладину, которая дотянулась до ножки)
+        for _ in range(2):
+            rest = [e for e in ends if not e.used and not e.terminal]
+            if not rest:
+                break
+            self.polys = {id(s): _axis_poly(s) for s in self.strokes}
+            # T за концом прямой цели берём только теперь: к этому времени перекладины и стойки достроены,
+            # и у конца есть выбор получше диагонали к ближайшему торцу
+            cands2 = [c for c in self.candidates(rest, allow_beyond=True) if c[0] == "T"]
+            plan2 = self.plan(cands2, set(), ends)
+            if not plan2:
+                break
+            self.apply_plan(plan2, ends)
         # свободные концы: достраиваем до торца, который виден в контуре
         cos_cap = math.cos(math.radians(50))
         for e in ends:
@@ -3035,12 +3146,149 @@ class _Connector:
                     e.mark = "cap"
                     continue
             e.mark = "open"
+        self.merge_nodes()
         self.polys = {id(s): _axis_poly(s) for s in self.strokes}
         self.crossings()
         for s in self.strokes:
             s.length = sum(_cubic_len(c) for c in s.axis)
         self.a.joints = self.joints
         self.a.end_marks = [(e.pos, e.mark) for e in ends if e.mark in ("open", "cap")]
+
+
+    # --- слияние близких узлов ------------------------------------------------------------
+    @staticmethod
+    def _end_tangent(s: Stroke, idx: int) -> Pt:
+        c = s.axis[-1] if idx == 1 else s.axis[0]
+        t = vunit(vsub(c[3], c[2])) if idx == 1 else vunit(vsub(c[0], c[1]))
+        if t is None:
+            t = vunit(vsub(c[3], c[0])) if idx == 1 else vunit(vsub(c[0], c[3]))
+        return t or (1.0, 0.0)
+
+    @staticmethod
+    def _move_end(s: Stroke, idx: int, M: Pt) -> None:
+        """Переносит конец оси штриха в точку M: прямое продление перестраивается, кривая сдвигается за концом."""
+        axis, tags = s.axis, s.tags
+        c = axis[-1] if idx == 1 else axis[0]
+        end = c[3] if idx == 1 else c[0]
+        if dist(end, M) < 0.05:
+            return
+        tag = tags[-1] if idx == 1 else tags[0]
+        if tag == "fit":  # конец измеренной оси: достраиваем коротким прямым участком
+            if idx == 1:
+                axis.append(line_cubic(end, M))
+                tags.append("ext")
+            else:
+                axis.insert(0, line_cubic(M, end))
+                tags.insert(0, "ext")
+            return
+        chord = vunit(vsub(c[3], c[0]))
+        straight = chord is not None and all(abs(vcross(chord, vsub(q, c[0]))) <= 0.25 for q in (c[1], c[2]))
+        if straight:
+            new = line_cubic(c[0], M) if idx == 1 else line_cubic(M, c[3])
+        else:
+            d = vsub(M, end)
+            new = (c[0], c[1], (c[2][0] + d[0], c[2][1] + d[1]), M) if idx == 1 else \
+                (M, (c[1][0] + d[0], c[1][1] + d[1]), c[2], c[3])
+        if idx == 1:
+            axis[-1] = new
+        else:
+            axis[0] = new
+
+    def merge_nodes(self) -> None:
+        """Узлы L, T, Y и концы осей, подходящие к ним, ближе prm.node_merge толщины сливаются в один узел.
+        Без этого у Y, К, ж две ветви садятся в точки в нескольких единицах друг от друга (два узла вместо одного).
+        Новая точка узла: пересечение направлений подходящих осей по методу наименьших квадратов (оси остаются
+        почти прямыми), для T она ещё и ложится на ось сквозного штриха."""
+        prm = self.prm
+        if prm.node_merge <= 0.0:
+            return
+        js = [j for j in self.joints if j.kind in ("L", "T", "Y")]
+        if not js:
+            return
+
+        def dm_of(*strokes) -> float:
+            return prm.node_merge * max(max(s.w_mean for s in strokes), 1.0)
+
+        # кластеры узлов по близости
+        parent = list(range(len(js)))
+
+        def find(i: int) -> int:
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        for i in range(len(js)):
+            for k in range(i + 1, len(js)):
+                if dist(js[i].pos, js[k].pos) <= dm_of(*(js[i].strokes + js[k].strokes)):
+                    parent[find(i)] = find(k)
+        groups: Dict[int, List[int]] = {}
+        for i in range(len(js)):
+            groups.setdefault(find(i), []).append(i)
+        dead: List[Joint] = []
+        for idxs in groups.values():
+            members = [js[i] for i in idxs]
+            strokes = []
+            for j in members:
+                for s in j.strokes:
+                    if all(s is not t for t in strokes):
+                        strokes.append(s)
+            dm = dm_of(*strokes)
+            P = (sum(j.pos[0] for j in members) / len(members), sum(j.pos[1] for j in members) / len(members))
+            # концы осей, подходящие к узлу, и сквозные штрихи (ось проходит через узел)
+            eps: List[Tuple[Stroke, int]] = []
+            through: List[Stroke] = []
+            for s in strokes:
+                p0, p1 = s.axis[0][0], s.axis[-1][3]
+                d0, d1 = min(dist(p0, j.pos) for j in members), min(dist(p1, j.pos) for j in members)
+                idx, d = (0, d0) if d0 <= d1 else (1, d1)
+                if d <= dm:
+                    eps.append((s, idx))
+                else:
+                    through.append(s)
+            if len(members) == 1 and not any(dist((s.axis[0][0] if i == 0 else s.axis[-1][3]), P) > 0.05 for s, i in eps):
+                continue  # все концы уже ровно в узле
+            # точка узла: наименьшие квадраты по направлениям подходящих осей
+            M = P
+            if len(eps) >= 2:
+                a11 = a12 = a22 = b1 = b2 = 0.0
+                for s, i in eps:
+                    E = s.axis[0][0] if i == 0 else s.axis[-1][3]
+                    t = self._end_tangent(s, i)
+                    n = (-t[1], t[0])
+                    a11 += n[0] * n[0]
+                    a12 += n[0] * n[1]
+                    a22 += n[1] * n[1]
+                    nE = n[0] * E[0] + n[1] * E[1]
+                    b1 += n[0] * nE
+                    b2 += n[1] * nE
+                det = a11 * a22 - a12 * a12
+                if det > 0.05 * len(eps) * len(eps) * 0.25:  # направления не почти параллельны
+                    Q = ((a22 * b1 - a12 * b2) / det, (-a12 * b1 + a11 * b2) / det)
+                    if dist(Q, P) <= dm:
+                        M = Q
+            # узел T лежит на оси сквозного штриха
+            for s in through:
+                poly = _axis_poly(s)
+                if len(poly) >= 2:
+                    Qp = min((_nearest_on_segment(M, a_, b_) for a_, b_ in zip(poly, poly[1:])), key=lambda q: dist(q, M))
+                    if dist(Qp, M) <= dm:
+                        M = Qp
+            for s, i in eps:
+                self._move_end(s, i, M)
+            keep = members[0]
+            keep.pos = M
+            keep.strokes = strokes
+            keep.support = max(j.support for j in members)
+            if len(strokes) >= 3:
+                keep.kind = "Y" if not through else keep.kind
+            dead.extend(members[1:])
+            for k, (X, e1, e2) in enumerate(self.corners):
+                if any(dist(X, j.pos) < 1e-6 or dist(X, j0) < 1e-6 for j in members for j0 in [j.pos]) or \
+                        any(dist(X, P0) < 1e-6 for P0 in [m_.pos for m_ in members]):
+                    self.corners[k] = (M, e1, e2)
+        if dead:
+            self.joints = [j for j in self.joints if all(j is not d for d in dead)]
 
     def crossings(self):
         """Оси двух штрихов пересекаются вдали от концов: узел X (скажем, диагонали x)."""
@@ -5085,6 +5333,11 @@ class MainWindow(QMainWindow):
              "Прямые куски склеиваются в один штрих, если их оси почти продолжают друг друга. "
              "Для дуг действует допуск выше. Мал: диагональ не слипается со стойкой (Y, K).",
              1.0, 45.0, 1.0, " °", 1),
+            ("line_merge_off", "Допуск смещения при склейке осей-прямых:",
+             "Прямые куски склеиваются в один штрих, только если лежат на одной прямой с таким допуском\n"
+             "бокового смещения (в толщинах). Ступенька в контуре (стойка Ц, Щ над перекладиной и хвост под\n"
+             "ней) даёт два штриха, а не одну косую ось.",
+             0.05, 0.6, 0.05, " толщ.", 2),
             ("gap_factor", "Макс. разрыв при склейке:", "Разрыв между кусками оси, в толщинах штриха.",
              0.0, 12.0, 0.1, " толщ.", 1),
             ("blob_ratio", "Короче этого считать пятном:",
@@ -5131,6 +5384,11 @@ class MainWindow(QMainWindow):
             "ось ведётся по линии, равноудалённой от контура с двух сторон (учитывая вырез между стойкой\n"
             "и чашей). Выключено: прежние шаблонные кривые (дуга по касательной, середина прохода)."))
         self._add_rows(gj, [
+            ("node_merge", "Слияние близких узлов: расстояние:",
+             "Узлы и концы осей, оказавшиеся ближе этого расстояния (в толщинах штрихов), считаются одним узлом:\n"
+             "оси сходятся в общей точке (пересечение их направлений), у T она лежит на оси сквозного штриха.\n"
+             "Лечит два почти совпадающих узла у У, К, ж. 0: выключено.",
+             0.0, 1.0, 0.05, " толщ.", 2),
             ("through_gap", "Сквозное соединение X: макс. разрыв между концами:",
              "Концы разных штрихов, смотрящие друг на друга почти вдоль соединяющей их линии (петля и диагональ\n"
              "в &, перекладина через стойку), соединяются плавной связкой: дальние концы продлеваются навстречу,\n"
