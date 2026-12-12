@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-StrokeLab: общая ось буквы и предсказание тонкого начертания.
+StrokeLab v0.2: общая ось буквы и предсказание тонкого начертания.
 
 Разбор по векторным данным шрифта, без растра и без диаграммы Вороного.
 
@@ -44,6 +44,28 @@ StrokeLab: общая ось буквы и предсказание тонког
 
 Запуск:
     python strokelab.py [путь_к_шрифту.otf]
+
+Изменения v15: убрано искусственное соединение конца оси с соседней осью у торца.
+Конец просто продолжается до первого пересечения с исходным контуром и обрезается там;
+геометрия соседних осей и топология соединений не меняются.
+Изменения v16: короткие участки вертикальной стойки, разделённые гладким узлом
+на внутреннем контуре, объединяются в самостоятельный штрих, если снаружи
+они опираются на одну длинную прямую стенку. Такой штрих не поглощается
+соседней дугой как короткая вставка. Общее ограничение line_merge_deg
+не меняется.
+Изменения v17–v19: если два отдельных дуговых рукава подходят к одной
+прямой стойке с противоположных сторон, угловой L-стык может быть заменён
+плавным входом T по измеренной средней линии.
+Изменение v20: если противоположный конец той же дуги уже получил medial-T
+вход в одну прямую стойку, второй конец может получить аналогичный вход в
+другую, почти параллельную прямую стойку. Это исправляет левое соединение m,
+не распространяя правило на наклонные ножки вроде R или повторный вход в ту же стойку P.
+Изменение v23: ось у стыков выравнивается по кривизне (fair_axes, fair_tol, fair_len). Контур гладкий, а ось
+в стыках дуги со стойкой, перекладиной или диагональю шла волной: S-изгибы, зигзаги, тугие завитки. Теперь
+угол наклона касательной вдоль оси сглаживается пентадиагональным сплайном (дуга и прямая не меняются).
+Концы осей, узлы стыков, касательные в них и настоящие углы закреплены; сдвиг не больше fair_tol местных
+толщин. Результат принимается, только если ось стала заметно ровнее, остаётся в материале и не получает
+новых пересечений, а число S-изгибов и пик поворота не растут.
 Шрифт можно перетащить мышью в окно.
 
 Управление на холсте:
@@ -57,6 +79,7 @@ from __future__ import annotations
 import math
 import os
 import sys
+import json
 import shutil
 import tempfile
 from types import SimpleNamespace
@@ -396,6 +419,12 @@ class Params:
     disc_slack: float = 1.0  # строгость проверки пустого круга (0.5 мягко .. 1.0 строго)
     merge_deg: float = 22.0  # допуск угла при склейке осей-дуг, градусы
     line_merge_deg: float = 4.0  # допуск угла при склейке осей-прямых, градусы (меньше, иначе ветвь Y слипается со стойкой)
+    merge_max_deg: float = 60.0  # макс. угол поворота дуги при плавном входе в стойку по касательной
+    merge_first: bool = True  # плавный вход по касательной пробуется раньше середины контура
+    link_parts: bool = True  # оторванная часть буквы (узел ножек у k) соединяется с ближайшей осью прямым отрезком в материале
+    through_exact: bool = True  # штрих сквозной, только если за углом материала больше естественного выступа угла (z: перекладина кончается в углу)
+    cap_stop_corner: bool = True  # устаревший параметр; сохранён для совместимости со старыми настройками
+    cap_terminal: bool = True  # у торцевых концов прямых штрихов (контур ближе term_factor) ось тоже доводится до торца
     node_merge: float = 0.15  # узлы и концы осей, оказавшиеся ближе этого расстояния (в толщинах), сливаются в один узел; 0: выключено
     line_merge_off: float = 0.2  # допуск бокового смещения при склейке осей-прямых, в толщинах: куски, смещённые больше (ступенька в контуре, стойка Ц над перекладиной и хвост под ней), остаются двумя штрихами
     gap_factor: float = 6.0  # макс. разрыв при склейке, в толщинах штриха
@@ -415,6 +444,9 @@ class Params:
     through_gap: float = 4.5  # концы разных штрихов, смотрящие друг на друга, соединяются плавной связкой через зону пересечения (X); макс. разрыв в толщинах, 0: выключено
     through_deg: float = 20.0  # макс. угол между направлением конца и линией к противоположному концу, градусы
     medial_joints: bool = True  # стыки дуг: ось ведётся по настоящей середине контура (круг, касающийся двух сторон), а не по шаблонной кривой
+    fair_axes: bool = True  # выравнивать кривизну осей у стыков: убрать S-изгибы, зигзаги и тугие завитки (концы, узлы и касательные в них не меняются)
+    fair_tol: float = 0.08  # макс. сдвиг оси при выравнивании, доля местной толщины штриха (больше ~0.12: предсказанный контур начинает отходить от исходного)
+    fair_len: float = 1.2  # на какой длине выравнивается кривизна, в толщинах штриха (больше: ровнее, меньше: ближе к измеренной оси)
 
 
 @dataclass(eq=False)
@@ -991,39 +1023,251 @@ def _ray_may_hit(o: Pt, d: Pt, bb) -> bool:
     return True
 
 
-def _ray_edge(e: Edge, o: Pt, d: Pt, eps: float) -> Optional[Tuple[float, float]]:
-    """Ближайшее пересечение луча o + s*d (s > eps) с ребром: (s, t)."""
-    poly = e.poly
-    n = len(poly) - 1
-    best = None
-    for i in range(n):
-        p0, p1 = poly[i], poly[i + 1]
-        ex, ey = p1[0] - p0[0], p1[1] - p0[1]
-        den = d[0] * ey - d[1] * ex
-        if abs(den) < 1e-12:
+def _poly_eval_ascending(coeffs: List[float], x: float) -> float:
+    """Вычисляет полином с коэффициентами в порядке возрастания степени."""
+    value = 0.0
+    for c in reversed(coeffs):
+        value = value * x + c
+    return value
+
+
+def _poly_roots_interval(coeffs: List[float], lo: float = 0.0, hi: float = 1.0) -> List[float]:
+    """Все вещественные корни полинома на [lo, hi], включая касательные корни.
+
+    Для степеней до пяти используем рекурсивное разбиение по корням производной.
+    Между соседними корнями производной полином монотонен, поэтому смена знака
+    обнаруживает каждый простой корень, а проверка критических точек — кратные.
+    Это надёжнее одиночного старта Ньютона около приблизительной точки пересечения.
+    """
+    if hi < lo:
+        lo, hi = hi, lo
+    c = [float(x) for x in coeffs]
+    if not c:
+        return []
+    scale = max(abs(x) for x in c)
+    if scale == 0.0:
+        return []
+    c = [x / scale for x in c]
+    while len(c) > 1 and abs(c[-1]) <= 1e-14:
+        c.pop()
+    degree = len(c) - 1
+    if degree <= 0:
+        return []
+    if degree == 1:
+        x = -c[0] / c[1]
+        return [min(hi, max(lo, x))] if lo - 1e-12 <= x <= hi + 1e-12 else []
+
+    deriv = [i * c[i] for i in range(1, len(c))]
+    critical = _poly_roots_interval(deriv, lo, hi)
+    knots = [lo]
+    for x in critical:
+        if x - knots[-1] > 1e-10:
+            knots.append(x)
+    if hi - knots[-1] > 1e-10:
+        knots.append(hi)
+    elif knots[-1] != hi:
+        knots[-1] = hi
+
+    value_tol = 2e-10
+    roots: List[float] = []
+    values = [_poly_eval_ascending(c, x) for x in knots]
+    for x, fx in zip(knots, values):
+        if abs(fx) <= value_tol:
+            roots.append(x)
+
+    for a, b, fa, fb in zip(knots, knots[1:], values, values[1:]):
+        if fa == 0.0 or fb == 0.0 or fa * fb > 0.0:
             continue
-        wx, wy = p0[0] - o[0], p0[1] - o[1]
-        s = (wx * ey - wy * ex) / den
-        u = (wx * d[1] - wy * d[0]) / den
-        if s > eps and -1e-7 <= u <= 1 + 1e-7 and (best is None or s < best[0]):
-            best = (s, (i + u) / n)
-    if best is None:
-        return None
-    s, t = best
-    if e.kind == "curve":  # уточняем по настоящей кубике (Ньютон)
-        for _ in range(4):
-            q = bez_pt(e.pts, t)
-            dq = bez_deriv(e.pts, t)
-            g = (q[0] - o[0]) * d[1] - (q[1] - o[1]) * d[0]
-            gp = dq[0] * d[1] - dq[1] * d[0]
-            if abs(gp) < 1e-12:
+        left, right = a, b
+        fl = fa
+        for _ in range(64):
+            mid = 0.5 * (left + right)
+            fm = _poly_eval_ascending(c, mid)
+            if abs(fm) <= 2e-15 or right - left <= 2e-14:
+                left = right = mid
                 break
-            t = min(1.0, max(0.0, t - g / gp))
-        q = bez_pt(e.pts, t)
-        s = (q[0] - o[0]) * d[0] + (q[1] - o[1]) * d[1]
-        if s <= eps:
+            if fl * fm <= 0.0:
+                right = mid
+            else:
+                left, fl = mid, fm
+        roots.append(0.5 * (left + right))
+
+    roots.sort()
+    unique: List[float] = []
+    for x in roots:
+        x = min(hi, max(lo, x))
+        if not unique or abs(x - unique[-1]) > 2e-7:
+            unique.append(x)
+        else:
+            unique[-1] = 0.5 * (unique[-1] + x)
+    return unique
+
+
+def _cubic_power_coeffs(p: Cubic) -> Tuple[List[float], List[float]]:
+    """Коэффициенты x(t), y(t) кубики Безье в степенном базисе."""
+    def one(k: int) -> List[float]:
+        p0, p1, p2, p3 = (q[k] for q in p)
+        return [p0,
+                3.0 * (p1 - p0),
+                3.0 * (p0 - 2.0 * p1 + p2),
+                -p0 + 3.0 * p1 - 3.0 * p2 + p3]
+    return one(0), one(1)
+
+
+def _cross_curve_poly(p: Cubic, origin: Pt, direction: Pt) -> List[float]:
+    """Полином cross(B(t)-origin, direction)."""
+    xs, ys = _cubic_power_coeffs(p)
+    xs[0] -= origin[0]
+    ys[0] -= origin[1]
+    return [xs[i] * direction[1] - ys[i] * direction[0] for i in range(4)]
+
+
+def _cubic_nearest_param(p: Cubic, point: Pt) -> Tuple[float, Pt, float]:
+    """Глобально ближайшая точка кубики к point: (distance, point, t).
+
+    Стационарные точки квадрата расстояния — корни полинома пятой степени
+    (B(t)-point)·B'(t). Проверяем все корни и оба конца кривой.
+    """
+    xs, ys = _cubic_power_coeffs(p)
+    xs[0] -= point[0]
+    ys[0] -= point[1]
+    dx = [xs[i] * i for i in range(1, 4)]
+    dy = [ys[i] * i for i in range(1, 4)]
+    poly = [0.0] * 6
+    for a, da in ((xs, dx), (ys, dy)):
+        for i, av in enumerate(a):
+            for j, dv in enumerate(da):
+                poly[i + j] += av * dv
+    candidates = [0.0, 1.0] + _poly_roots_interval(poly, 0.0, 1.0)
+    best_d = float("inf")
+    best_q = p[0]
+    best_t = 0.0
+    for t in candidates:
+        q = bez_pt(p, t)
+        d = dist(point, q)
+        if d < best_d:
+            best_d, best_q, best_t = d, q, t
+    return best_d, best_q, best_t
+
+
+def _ray_edge(e: Edge, o: Pt, d: Pt, eps: float) -> Optional[Tuple[float, float]]:
+    """Ближайшее пересечение луча o+s*d (s > eps) с ребром: (s, t).
+
+    Для прямых используется точное пересечение отрезков. Для кубики решается
+    уравнение пересечения прямой с Безье и проверяются ВСЕ корни, в том числе
+    касательные. d обычно единичная нормаль, но поддерживается и произвольный d.
+    """
+    dd = vdot(d, d)
+    if dd < 1e-20:
+        return None
+    if e.kind == "line":
+        p0, p1 = e.pts[0], e.pts[3]
+        hit = _seg_ray(o, d, p0, p1)
+        if hit is None:
             return None
-    return s, t
+        s, u = hit
+        if s <= eps or u < -1e-8 or u > 1.0 + 1e-8:
+            return None
+        return s, min(1.0, max(0.0, u))
+
+    roots = _poly_roots_interval(_cross_curve_poly(e.pts, o, d), 0.0, 1.0)
+    best: Optional[Tuple[float, float]] = None
+    dlen = math.sqrt(dd)
+    for t in roots:
+        q = bez_pt(e.pts, t)
+        delta = vsub(q, o)
+        # Отсекаем численные корни, которые не лежат на прямой.
+        if abs(vcross(delta, d)) / dlen > max(1e-7, e.length * 1e-10):
+            continue
+        along = vdot(delta, d) / dd
+        if along <= eps:
+            continue
+        if best is None or along < best[0]:
+            best = (along, t)
+    return best
+
+
+def _segment_edge_params(p: Pt, q: Pt, e: Edge) -> List[float]:
+    """Параметры пересечения отрезка p-q с ребром контура (в координатах отрезка)."""
+    r = vsub(q, p)
+    rr = vdot(r, r)
+    if rr < 1e-20:
+        return []
+    if (max(p[0], q[0]) < e.bbox[0] or min(p[0], q[0]) > e.bbox[2] or
+            max(p[1], q[1]) < e.bbox[1] or min(p[1], q[1]) > e.bbox[3]):
+        return []
+
+    hits: List[float] = []
+    if e.kind == "line":
+        a, b = e.pts[0], e.pts[3]
+        edge_v = vsub(b, a)
+        den = vcross(r, edge_v)
+        ap = vsub(a, p)
+        scale = max(math.sqrt(rr), e.length, 1.0)
+        tol = 1e-10 * scale
+        if abs(den) > 1e-12 * scale * scale:
+            u = vcross(ap, edge_v) / den
+            v = vcross(ap, r) / den
+            if -1e-8 <= u <= 1.0 + 1e-8 and -1e-8 <= v <= 1.0 + 1e-8:
+                hits.append(min(1.0, max(0.0, u)))
+        elif abs(vcross(ap, r)) <= tol:
+            # Коллинеарное наложение: включаем границы общего участка.
+            hits.extend((vdot(vsub(a, p), r) / rr, vdot(vsub(b, p), r) / rr))
+        return [u for u in hits if -1e-8 <= u <= 1.0 + 1e-8]
+
+    # cross(B(t)-p, q-p) = 0; кратные корни включаются решателем.
+    roots = _poly_roots_interval(_cross_curve_poly(e.pts, p, r), 0.0, 1.0)
+    for t in roots:
+        x = bez_pt(e.pts, t)
+        u = vdot(vsub(x, p), r) / rr
+        if -1e-8 <= u <= 1.0 + 1e-8:
+            hits.append(min(1.0, max(0.0, u)))
+    return hits
+
+
+def _segment_boundary_params(p: Pt, q: Pt, edges: List[Edge]) -> List[float]:
+    values = [0.0, 1.0]
+    for e in edges:
+        values.extend(_segment_edge_params(p, q, e))
+    values.sort()
+    out: List[float] = []
+    for u in values:
+        u = min(1.0, max(0.0, u))
+        if not out or u - out[-1] > 1e-7:
+            out.append(u)
+    return out
+
+
+def _segment_inside(p: Pt, q: Pt, edges: List[Edge], polys: List[List[Pt]]) -> bool:
+    """Точная по пересечениям проверка: каждый открытый интервал отрезка в материале."""
+    if dist(p, q) < 1e-9:
+        return winding_number(p, polys) != 0
+    cuts = _segment_boundary_params(p, q, edges)
+    for a, b in zip(cuts, cuts[1:]):
+        if b - a <= 1e-8:
+            continue
+        # Несколько внутренних контрольных точек защищают от вырожденного касания
+        # или численно почти совпавшей границы, не заменяя поиск пересечений.
+        for f in (0.25, 0.5, 0.75):
+            if winding_number(lerp(p, q, a + (b - a) * f), polys) == 0:
+                return False
+    return True
+
+
+def _segment_exit_distance(p: Pt, d: Pt, limit: float,
+                           edges: List[Edge], polys: List[List[Pt]]) -> float:
+    """Первое расстояние, после которого луч покидает материал; касания не считаются выходом."""
+    if limit <= 0.0 or winding_number(p, polys) == 0:
+        return 0.0
+    q = (p[0] + d[0] * limit, p[1] + d[1] * limit)
+    cuts = _segment_boundary_params(p, q, edges)
+    for a, b in zip(cuts, cuts[1:]):
+        if b - a <= 1e-8:
+            continue
+        mid = (a + b) * 0.5
+        if winding_number(lerp(p, q, mid), polys) == 0:
+            return a * limit
+    return limit
 
 
 class _StrokeFinder:
@@ -1223,13 +1467,61 @@ class _StrokeFinder:
         Шаг выборки привязан к оценённой толщине штриха: узкая полость или вырез
         между тремя прежними контрольными точками больше не остаётся незамеченным.
         """
-        length = dist(p, q)
-        step = max(1.0, 0.25 * self.w_est)
-        n = max(3, min(64, int(math.ceil(length / step))))
-        for i in range(1, n):
-            if winding_number(lerp(p, q, i / n), self.a.polys) == 0:
-                return False
-        return True
+        return _segment_inside(p, q, self.a.edges, self.a.polys)
+
+    @staticmethod
+    def _adjacent_side_join(P: Piece, Q: Piece, max_angle: float = 8.0) -> bool:
+        """Проверяет два коротких фрагмента одной стойки.
+
+        Допуск склейки немного расширяется только в частном случае:
+        - оба фрагмента являются прямыми срединными участками;
+        - они имеют одну общую длинную прямую сторону контура;
+        - противоположные стороны являются соседними кривыми одного контура;
+        - соседние кривые соединены гладким узлом;
+        - концы срединных участков практически совпадают;
+        - оба направления осей согласованы с общей прямой стенкой.
+
+        Это позволяет сохранить вертикальный штрих в g, где пара участков
+        по отдельности короче порога blob_ratio. Общие угловые допуски не меняются.
+        """
+        shared = [edge for edge in (P.a, P.b) if edge is Q.a or edge is Q.b]
+        if len(shared) != 1:
+            return False
+
+        shared_edge = shared[0]
+        other_p = P.b if P.a is shared_edge else P.a
+        other_q = Q.b if Q.a is shared_edge else Q.a
+
+        if other_p.contour != other_q.contour:
+            return False
+        if shared_edge.kind != "line" or other_p.kind != "curve" or other_q.kind != "curve":
+            return False
+        if shared_edge.length < 2.0 * max(P.length, Q.length):
+            return False
+
+        shared_tangent = shared_edge.tangent(0.5)
+        axis_p = vunit(vsub(P.axis[3], P.axis[0]))
+        axis_q = vunit(vsub(Q.axis[3], Q.axis[0]))
+        if axis_p is None or axis_q is None:
+            return False
+        limit = math.sin(math.radians(max_angle))
+        if (abs(vcross(shared_tangent, axis_p)) > limit or
+                abs(vcross(shared_tangent, axis_q)) > limit):
+            return False
+
+        common_vertices = [v for v in (other_p.v_start, other_p.v_end)
+                           if v is not None and
+                           (v is other_q.v_start or v is other_q.v_end)]
+        if not common_vertices:
+            return False
+        if any(v.kind != "smooth" or abs(v.angle) > 10.0 for v in common_vertices):
+            return False
+
+        endpoint_gap = min(
+            dist(P.axis[i], Q.axis[j])
+            for i in (0, 3) for j in (0, 3)
+        )
+        return endpoint_gap <= max(0.5, 0.02 * max(P.width, Q.width))
 
     def compatible(self, P: Piece, Q: Piece, allow_stub: bool = False) -> bool:
         """allow_stub=False: склеиваются только прямая с прямой и дуга с дугой.
@@ -1254,7 +1546,10 @@ class _StrokeFinder:
         if P.kind == "line" and Q.kind == "line" and not allow_stub:
             u = vunit(vsub(P.axis[3], P.axis[0]))
             v = vunit(vsub(Q.axis[3], Q.axis[0]))
-            if not u or not v or abs(vcross(u, v)) > math.sin(math.radians(prm.line_merge_deg)):
+            if not u or not v:
+                return False
+            angle_error = math.degrees(math.atan2(abs(vcross(u, v)), abs(vdot(u, v))))
+            if angle_error > prm.line_merge_deg and not self._adjacent_side_join(P, Q):
                 return False
             uu = u if P.length >= Q.length else v
             g = vsub(qe, pe)
@@ -1309,7 +1604,10 @@ class _StrokeFinder:
 
         while rest:
             if len(rest) == 1:
-                out.append(([rest[0]], [rest[0].axis], []))
+                # Не выбрасываем адаптивную аппроксимацию: одиночная кривая может
+                # состоять из нескольких кубик, если одна кубика не укладывается в допуск.
+                only = rest[0]
+                out.append(([only], list(only.axis_parts or [only.axis]), []))
                 break
             best = None
             for p in rest:  # начало цепочки: самый свободный конец
@@ -1437,7 +1735,24 @@ class _StrokeFinder:
         by_root: Dict[int, List[int]] = {}
         for i in range(len(cand)):
             by_root.setdefault(find(i), []).append(i)
+
+        # Группа из коротких прямых фрагментов может быть настоящей стойкой,
+        # а не короткой вставкой между дугами. Если склейка подтверждена
+        # общей длинной стенкой и гладким узлом контура, не поглощаем её
+        # соседней дугой на следующем проходе.
+        protected_roots = set()
+        for root, idxs in by_root.items():
+            group_pieces = [cand[i] for i in idxs]
+            if len(group_pieces) < 2 or any(p.kind != "line" for p in group_pieces):
+                continue
+            if any(self._adjacent_side_join(group_pieces[i], group_pieces[j])
+                   for i in range(len(group_pieces))
+                   for j in range(i + 1, len(group_pieces))):
+                protected_roots.add(root)
+
         for root, idxs in list(by_root.items()):
+            if root in protected_roots:
+                continue
             if any(cand[i].kind != "line" for i in idxs):
                 continue
             ln, wm = group_stats(idxs)
@@ -1631,7 +1946,9 @@ def mark_dots(a: "Analysis", prm: Params) -> None:
         out.extend(ss)
     # контур, не принадлежащий ни одному штриху (круглая точка не даёт пар сторон), но компактный
     for c, poly in enumerate(a.polys):
-        if c in owner or len(poly) < 3:
+        # Без найденного настоящего штриха нет масштаба, относительно которого
+        # можно отличить типографскую точку от маленького самостоятельного глифа.
+        if w_ref is None or c in owner or len(poly) < 3:
             continue
         xs = [q[0] for q in poly]
         ys = [q[1] for q in poly]
@@ -1911,6 +2228,196 @@ class _Link:
         return self.cubics[-1][3]
 
 
+# ----------------------------------------------------------------------------------------------
+#  Выравнивание кривизны осей у стыков (v23)
+#
+#  Ось в стыке строится по срединной трассе и «мостам», а концы и касательные заданы узлами,
+#  поэтому весь поворот нередко сжимается в короткий завиток или S-изгиб, хотя контур гладкий.
+#  Здесь ось выравнивается в области угла наклона касательной: угол как функция длины
+#  сглаживается пентадиагональным сплайном. Дуга окружности (угол линеен по длине) и прямая при
+#  этом не меняются, исчезают только зигзаги кривизны. Концы и касательные в них закреплены.
+# ----------------------------------------------------------------------------------------------
+def _solve_pentadiagonal(a0: List[float], a1: List[float], a2: List[float], b: List[float]) -> List[float]:
+    """Симметричная пятидиагональная система A x = b (разложение LDL^T).
+    a0: диагональ, a1[i] = A[i, i+1], a2[i] = A[i, i+2]."""
+    n = len(b)
+    d = [0.0] * n
+    l1 = [0.0] * n
+    l2 = [0.0] * n
+    for i in range(n):
+        di = a0[i]
+        if i >= 1:
+            di -= l1[i - 1] * l1[i - 1] * d[i - 1]
+        if i >= 2:
+            di -= l2[i - 2] * l2[i - 2] * d[i - 2]
+        if di < 1e-12:
+            di = 1e-12
+        d[i] = di
+        if i + 1 < n:
+            v = a1[i]
+            if i >= 1:
+                v -= l2[i - 1] * d[i - 1] * l1[i - 1]
+            l1[i] = v / di
+        if i + 2 < n:
+            l2[i] = a2[i] / di
+    y = [0.0] * n
+    for i in range(n):
+        v = b[i]
+        if i >= 1:
+            v -= l1[i - 1] * y[i - 1]
+        if i >= 2:
+            v -= l2[i - 2] * y[i - 2]
+        y[i] = v
+    x = [0.0] * n
+    for i in range(n - 1, -1, -1):
+        v = y[i] / d[i]
+        if i + 1 < n:
+            v -= l1[i] * x[i + 1]
+        if i + 2 < n:
+            v -= l2[i] * x[i + 2]
+        x[i] = v
+    return x
+
+
+def _smooth_tangent_angles(theta: List[float], th_a: float, th_b: float, lam: float) -> List[float]:
+    """Сглаживает углы сегментов theta. th_a, th_b: закреплённые углы до первого и после последнего.
+    Минимум суммы (x - theta)^2 + lam * сумма вторых разностей x в квадрате; линейный по длине угол
+    (дуга окружности) остаётся без изменений."""
+    n = len(theta)
+    a0 = [0.0] * n
+    a1 = [0.0] * n
+    a2 = [0.0] * n
+    b = list(theta)
+    for k in range(n):
+        a0[k] = 1.0 + lam * ((1.0 if k >= 1 else 0.0) + 4.0 + (1.0 if k + 1 < n else 0.0))
+        if k + 1 < n:
+            a1[k] = -4.0 * lam
+        if k + 2 < n:
+            a2[k] = lam
+    b[0] += 2.0 * lam * th_a
+    if n > 1:
+        b[1] -= lam * th_a
+        b[n - 2] -= lam * th_b
+    b[n - 1] += 2.0 * lam * th_b
+    return _solve_pentadiagonal(a0, a1, a2, b)
+
+
+def _smootherstep(u: float) -> float:
+    u = 0.0 if u < 0.0 else (1.0 if u > 1.0 else u)
+    return u * u * u * (u * (6.0 * u - 15.0) + 10.0)
+
+
+def _segment_angles(P: List[Pt], ref: float) -> List[float]:
+    """Углы сегментов ломаной, развёрнутые непрерывно, начиная от угла ref."""
+    out: List[float] = []
+    prev = ref
+    for p, q in zip(P, P[1:]):
+        a = math.atan2(q[1] - p[1], q[0] - p[0])
+        while a - prev > math.pi:
+            a -= 2.0 * math.pi
+        while a - prev < -math.pi:
+            a += 2.0 * math.pi
+        out.append(a)
+        prev = a
+    return out
+
+
+def _turn_stats(th: List[float], th_a: float, th_b: float) -> Tuple[float, float, int]:
+    """По углам сегментов: шероховатость, наибольший поворот на шаге (рад), число S-изгибов.
+    S-изгиб: смена знака кривизны между двумя долями, каждая из которых поворачивает не меньше ~3°."""
+    seq = [th_a] + list(th) + [th_b]
+    turns = [seq[i + 1] - seq[i] for i in range(len(seq) - 1)]
+    rough = sum((turns[i + 1] - turns[i]) ** 2 for i in range(len(turns) - 1))
+    mx = max((abs(t) for t in turns[1:-1]), default=0.0)
+    runs: List[List[float]] = []
+    k = len(turns)
+    for i in range(k):
+        v = sum(turns[max(0, i - 1):min(k, i + 2)])  # окно в 3 шага гасит шум дискретизации
+        if abs(v) < 1e-4:
+            continue
+        sg = 1.0 if v > 0 else -1.0
+        if runs and runs[-1][0] == sg:
+            runs[-1][1] += turns[i]
+        else:
+            runs.append([sg, turns[i]])
+    big = [r for r in runs if abs(r[1]) >= 0.05]
+    sb = sum(1 for i in range(1, len(big)) if big[i][0] != big[i - 1][0])
+    return rough, mx, sb
+
+
+def _fair_polyline(P: List[Pt], t0: Pt, t1: Pt, lam: float) -> Tuple[List[Pt], Tuple[float, float, int], Tuple[float, float, int]]:
+    """P: N+1 точка, равномерная по длине. Возвращает выровненную ломаную с теми же концами и теми же
+    касательными в них, а также статистику поворотов (шероховатость, пик, S-изгибы) до и после."""
+    N = len(P) - 1
+    th_a = math.atan2(t0[1], t0[0])
+    th = _segment_angles(P, th_a)
+    while th[0] - th_a > math.pi:
+        th_a += 2.0 * math.pi
+    while th[0] - th_a < -math.pi:
+        th_a -= 2.0 * math.pi
+    th_b = math.atan2(t1[1], t1[0])
+    while th_b - th[-1] > math.pi:
+        th_b -= 2.0 * math.pi
+    while th_b - th[-1] < -math.pi:
+        th_b += 2.0 * math.pi
+    x = _smooth_tangent_angles(th, th_a, th_b, lam)
+    L = sum(dist(p, q) for p, q in zip(P, P[1:]))
+    hs = L / N
+    Q = [P[0]]
+    for a in x:
+        q = Q[-1]
+        Q.append((q[0] + hs * math.cos(a), q[1] + hs * math.sin(a)))
+    # Невязка конца распределяется плавно (производные на концах не меняются: касательные целы).
+    ex, ey = P[-1][0] - Q[-1][0], P[-1][1] - Q[-1][1]
+    for i in range(N + 1):
+        f = _smootherstep(i / N)
+        Q[i] = (Q[i][0] + ex * f, Q[i][1] + ey * f)
+    thq = _segment_angles(Q, th_a)
+    return Q, _turn_stats(th, th_a, th_b), _turn_stats(thq, th_a, th_b)
+
+
+def _proper_cross(p: Pt, q: Pt, r: Pt, s: Pt, margin: float = 0.5) -> bool:
+    """Отрезки pq и rs пересекаются, и концы каждого лежат по разные стороны другого не ближе margin."""
+    lp = dist(p, q)
+    lr = dist(r, s)
+    if lp < 1e-9 or lr < 1e-9:
+        return False
+    d1 = vcross(vsub(q, p), vsub(r, p)) / lp
+    d2 = vcross(vsub(q, p), vsub(s, p)) / lp
+    d3 = vcross(vsub(s, r), vsub(p, r)) / lr
+    d4 = vcross(vsub(s, r), vsub(q, r)) / lr
+    return d1 * d2 < 0 and abs(d1) > margin and abs(d2) > margin and d3 * d4 < 0 and abs(d3) > margin and abs(d4) > margin
+
+
+def _count_crossings(A: List[Pt], others: List[List[Pt]], skip: int = 3) -> int:
+    """Число пересечений ломаной A с ломаными others; по skip сегментов у концов не проверяются
+    (там ось по построению касается стыка)."""
+    if len(A) < 2 * skip + 3:
+        return 0
+    core = A[skip:len(A) - skip]
+    bx0, bx1 = min(p[0] for p in core), max(p[0] for p in core)
+    by0, by1 = min(p[1] for p in core), max(p[1] for p in core)
+    n = 0
+    for B in others:
+        if len(B) < 2:
+            continue
+        if max(p[0] for p in B) < bx0 or min(p[0] for p in B) > bx1 \
+                or max(p[1] for p in B) < by0 or min(p[1] for p in B) > by1:
+            continue
+        for i in range(len(core) - 1):
+            p, q = core[i], core[i + 1]
+            lo_x, hi_x = min(p[0], q[0]), max(p[0], q[0])
+            lo_y, hi_y = min(p[1], q[1]), max(p[1], q[1])
+            for j in range(len(B) - 1):
+                r, s = B[j], B[j + 1]
+                if max(r[0], s[0]) < lo_x or min(r[0], s[0]) > hi_x \
+                        or max(r[1], s[1]) < lo_y or min(r[1], s[1]) > hi_y:
+                    continue
+                if _proper_cross(p, q, r, s):
+                    n += 1
+    return n
+
+
 class _Connector:
     G1_DEG = 20.0  # концы почти продолжают друг друга: плавное соединение
 
@@ -1922,6 +2429,17 @@ class _Connector:
         self.polys: Dict[int, List[Pt]] = {}
         self.ink = {id(s): {c for p in s.pieces for c in (p.a.contour, p.b.contour)} for s in self.strokes}
         self._memo: Dict[tuple, Optional[_Link]] = {}  # результаты трассировки: plan() зовётся несколько раз
+        self._medial_join_targets: set = set()  # стойки, к которым уже найден плавный вход по средней линии
+        self._multi_arm_t_targets: Dict[int, List[Tuple[int, int]]] = {}  # (id дуги, сторона стойки), рукава для каждой прямой стойки
+
+    def _medial_fit_tolerance(self, width: float) -> float:
+        """Допуск аппроксимации трассы средней линии: небольшая доля локальной толщины.
+
+        Старый допуск 0.0005 em (обычно 0.5 единицы) заставлял _fit_path повторять
+        малые колебания последовательности snap-точек. Новый предел остаётся малым
+        относительно ширины штриха и ограничен сверху, чтобы не срезать реальные изгибы.
+        """
+        return max(1.0, min(4.0, 0.015 * max(width, 1.0)))
 
     def record_cap(self, e: "End", h) -> None:
         """Торец, в который упирается конец оси: лента режется по его линии, а не перпендикулярно оси."""
@@ -1933,7 +2451,27 @@ class _Connector:
         return winding_number(p, self.a.polys) != 0
 
     def seg_inside(self, p: Pt, q: Pt, n: int = 4) -> bool:
-        return all(self.inside(lerp(p, q, (i + 1) / (n + 1))) for i in range(n))
+        # n оставлен в сигнатуре для совместимости со всеми существующими вызовами.
+        return _segment_inside(p, q, self.a.edges, self.a.polys)
+
+    def _signed_side_of_line(self, p: Pt, stroke: "Stroke") -> float:
+        """Знаковое боковое смещение точки относительно оси прямого штриха.
+
+        Знак задаёт сторону стойки и позволяет отличить два рукава,
+        входящие в неё с противоположных сторон, от двух деталей,
+        подходящих к одной и той же стороне (например, перекладина и чаша R).
+        """
+        poly = self.polys.get(id(stroke), [])
+        if len(poly) < 2:
+            return 0.0
+        axis_dir = vunit(vsub(poly[-1], poly[0]))
+        if axis_dir is None:
+            return 0.0
+        nearest = min(
+            (_nearest_on_segment(p, a_, b_) for a_, b_ in zip(poly, poly[1:])),
+            key=lambda q: dist(p, q),
+        )
+        return vcross(axis_dir, vsub(p, nearest))
 
     def near_ink(self, X: Pt, tol: float) -> bool:
         """Точка стыка лежит в материале или не дальше tol от контура (вершина V за обрезанным основанием не годится)."""
@@ -1972,24 +2510,8 @@ class _Connector:
         return s - 1.0, e, tb, e.point(tb)
 
     def ink_ahead(self, P: Pt, d: Pt, limit: float) -> float:
-        """Сколько материала идёт из точки P вперёд по направлению d (до limit). 0: P вне материала."""
-        step = max(1.5, limit / 60.0)
-        s = 0.0
-        if not self.inside(P):
-            return 0.0
-        while s < limit:
-            s2 = min(limit, s + step)
-            if not self.inside((P[0] + d[0] * s2, P[1] + d[1] * s2)):
-                lo, hi = s, s2
-                for _ in range(8):
-                    mid = 0.5 * (lo + hi)
-                    if self.inside((P[0] + d[0] * mid, P[1] + d[1] * mid)):
-                        lo = mid
-                    else:
-                        hi = mid
-                return 0.5 * (lo + hi)
-            s = s2
-        return limit
+        """Сколько материала идёт из P вперёд до limit; границы ищутся по точным пересечениям."""
+        return _segment_exit_distance(P, d, limit, self.a.edges, self.a.polys)
 
     def hits(self, o: Pt, d: Pt, limit: float) -> List[float]:
         """Расстояния до последовательных пересечений луча с контуром (до limit)."""
@@ -2311,6 +2833,7 @@ class _Connector:
             return None
         return _Link(cubics, "mid", [(q, e.w) for q in samples[1::2]], cut=Q, how="oval")
 
+
     def medial_arm(self, e: "End", s2: "Stroke") -> Optional[_Link]:
         """Конец дуги e доводится до оси прямой стойки s2 по середине контура. Ось дуги идёт
         вдоль настоящей срединной линии между вырезом и чашей, затем по касательной входит в
@@ -2352,7 +2875,7 @@ class _Connector:
             if dist(F, X) > 0.5 * w2 or not self.seg_inside(F, X, 3):
                 return None
         path = [e.pos] + pts[1:] + ([X] if dist(X, F) > 0.05 else [])
-        cubics = _fit_path(path, e.t, None, max(0.35, 0.0005 * self.upm))
+        cubics = _fit_path(path, e.t, None, self._medial_fit_tolerance(wmax))
         if not cubics or not all(self.inside(q) for c in cubics for q in flatten(c, 10)[1:-1]):
             return None
         prof = [(q, 2.0 * r) for q, r in zip(pts[1:], rad[1:])]
@@ -2397,7 +2920,7 @@ class _Connector:
         if abs(angle_deg(tin, (-e2.t[0], -e2.t[1]))) > 30.0:
             return None  # подход к e2 не вдоль её оси: это другая ветвь
         cubics = _fit_path([e1.pos] + pts[1:] + [target], e1.t, (-e2.t[0], -e2.t[1]),
-                           max(0.35, 0.0005 * self.upm))
+                           self._medial_fit_tolerance(wmax))
         if not cubics or not all(self.inside(q) for c in cubics for q in flatten(c, 10)[1:-1]):
             return None
         return _Link(cubics, "mid", [(q, 2.0 * r) for q, r in zip(pts[1:], rad[1:])])
@@ -2408,11 +2931,9 @@ class _Connector:
         axis, tags = e.s.axis, e.s.tags
         best = None
         for i, c in enumerate(axis):
-            for k in range(0, 49):
-                u = k / 48.0
-                d = dist(bez_pt(c, u), Q)
-                if best is None or d < best[0]:
-                    best = (d, i, u)
+            d, _q, u = _cubic_nearest_param(c, Q)
+            if best is None or d < best[0]:
+                best = (d, i, u)
         d, i, u = best
         c = axis[i]
         # де Кастельжо: левая (0..u) и правая (u..1) части
@@ -2584,7 +3105,7 @@ class _Connector:
             wgt = min(1.0, s_ / 0.25, (1.0 - s_) / 0.25)  # у концов поправка гаснет: положение и касательная целы
             wgt = wgt * wgt * (3.0 - 2.0 * wgt)
             new.append((q[0] + delta[i][0] * wgt, q[1] + delta[i][1] * wgt))
-        cubics = _fit_path(new, t0, t1, max(0.35, 0.0005 * self.upm))
+        cubics = _fit_path(new, t0, t1, self._medial_fit_tolerance(wm))
         if not cubics:
             return None
         smp = [q for c in cubics for q in flatten(c, 16)]
@@ -2670,7 +3191,7 @@ class _Connector:
         theta = math.acos(cos_t)
         # Круговая конструкция устойчива только в умеренном диапазоне углов.
         # Вне него вызывающий код пробует corridor_path(), а не прямой fallback.
-        if theta < math.radians(8) or theta > math.radians(40):
+        if theta < math.radians(8) or theta > math.radians(self.prm.merge_max_deg):
             return None
         R = D / (1.0 - cos_t)
         sh = R * math.sin(theta)
@@ -2796,9 +3317,9 @@ class _Connector:
         дальше, чем нужно для угла (полтолщины второго штриха, у острого угла больше). Если штрих идёт
         дальше (перекладина д, Д тянется за стойку), это не угол, а T на сквозной штрих."""
         lines = [(e, o) for e, o in ((e1, e2), (e2, e1)) if e.s.kind == "line"]
+        wmax = max(e1.w, e2.w)
         if not lines:
             return True
-        wmax = max(e1.w, e2.w)
         if e1.s.kind == "line" and e2.s.kind == "line" and sin_t >= 0.85:
             O = (X[0] + 0.5 * e2.w * e1.t[0] + 0.5 * e1.w * e2.t[0], X[1] + 0.5 * e2.w * e1.t[1] + 0.5 * e1.w * e2.t[1])
             if self._contour_dist(O, 0.5 * wmax) <= 0.25 * wmax:
@@ -2926,6 +3447,65 @@ class _Connector:
         res = []
         for c in cands:
             kind, cost, e1, e2, X, s2, wm, sin_t = c
+            prefer_medial = False
+
+            # Дугообразный рукав может подходить к концу прямой стойки чуть за её
+            # измеренным осевым отрезком. Если оба конца направлены к одной точке,
+            # а выход за конец стойки не превышает примерно половины её толщины,
+            # это не угловой L, а плавный вход дуги в стойку. Переклассифицируем
+            # только такую пару и сразу отмечаем оба конца, чтобы второй проход
+            # не построил обратное дублирующее соединение.
+            if kind == "L" and e2 is not None and {e1.s.kind, e2.s.kind} == {"arc", "line"}:
+                arc_end = e1 if e1.s.kind == "arc" else e2
+                line_end = e1 if e1.s.kind == "line" else e2
+                to_x_line = vsub(X, line_end.pos)
+                line_along = vdot(to_x_line, line_end.t)
+                line_perp = abs(vcross(to_x_line, line_end.t))
+                to_x_arc = vsub(X, arc_end.pos)
+                arc_along = vdot(to_x_arc, arc_end.t)
+                arc_perp = abs(vcross(to_x_arc, arc_end.t))
+                line_tol = 0.52 * line_end.w
+                arc_tol = 1.5 * arc_end.w
+                own_side = self._signed_side_of_line(arc_end.pos, line_end.s)
+                sibling_arm = any(
+                    sid != id(arc_end.s) and own_side * side < 0.0
+                    for sid, side in self._multi_arm_t_targets.get(id(line_end.s), [])
+                )
+                # Симметричная конструкция может быть не только у одной стойки
+                # с двумя рукавами по разным сторонам (например, B), но и у дуги,
+                # соединяющей ДВЕ разные параллельные стойки (левая арка m).
+                # Если другой конец этой же дуги уже получил настоящий medial-T
+                # вход в первую стойку, допускаем такой же medial-T для второго
+                # конца во вторую стойку. Не срабатывает для P (та же стойка)
+                # и для R (вторая цель — наклонная ножка, не параллельная стойка).
+                paired_medial_arm = False
+                for prev in res:
+                    if (prev[0] != "T" or prev[9] is None or prev[9].how != "medial"
+                            or prev[2].s is not arc_end.s or prev[2].idx == arc_end.idx
+                            or prev[5] is None or prev[5] is line_end.s or prev[5].kind != "line"):
+                        continue
+                    prev_poly = self.polys.get(id(prev[5]), [])
+                    cur_poly = self.polys.get(id(line_end.s), [])
+                    prev_dir = vunit(vsub(prev_poly[-1], prev_poly[0])) if len(prev_poly) >= 2 else None
+                    cur_dir = vunit(vsub(cur_poly[-1], cur_poly[0])) if len(cur_poly) >= 2 else None
+                    if (prev_dir is not None and cur_dir is not None
+                            and abs(vcross(prev_dir, cur_dir)) <= math.sin(math.radians(12.0))):
+                        paired_medial_arm = True
+                        break
+                if ((sibling_arm or paired_medial_arm) and not line_end.terminal
+                        and 0.0 < line_along <= line_tol
+                        and line_perp <= max(2.0, 0.06 * line_end.w)
+                        and -0.05 * arc_end.w <= arc_along <= arc_tol
+                        and arc_perp <= max(2.0, 0.08 * arc_end.w)
+                        and self.seg_inside(arc_end.pos, X, 3)):
+                    kind = "T"
+                    e1, e2 = arc_end, line_end
+                    s2 = line_end.s
+                    wm = max(arc_end.w, line_end.w)
+                    sin_t = abs(vcross(arc_end.t, line_end.t))
+                    cost = max(0.0, arc_along) / max(arc_end.w, line_end.w)
+                    prefer_medial = True
+
             if id(e1) in used or (e2 is not None and id(e2) in used) or (id(e1), id(e2)) in banned:
                 continue
             sup = self.support(X, e1.w, wm if e2 is None else e2.w, sin_t)
@@ -2951,8 +3531,17 @@ class _Connector:
                 # между чашей и стойкой в b/d/p/q.
                 curved_join = e1.s.kind == "arc" or s2.kind == "arc"
                 arc_to_stem = e1.s.kind == "arc" and s2.kind == "line"
-                if arc_to_stem and prm.arm_continue:
+                if path is None and arc_to_stem and prefer_medial:
+                    path = self.medial_arm(e1, s2)  # у соединения за концом стойки предпочитаем измеренную середину прохода
+                    if path is not None:
+                        self._medial_join_targets.add(id(s2))
+                if path is None and arc_to_stem and id(s2) in self._medial_join_targets:
+                    path = self.merge_link(e1, X, s2)  # второй рукав входит в ту же стойку отдельной плавной дугой
+                if path is None and arc_to_stem and prm.arm_continue:
                     path = self.continue_arm(e1, s2, ends)  # продолжение кривой чаши
+                if path is None and arc_to_stem and prm.merge_first:
+                    cub = self.tangent_merge(e1, s2)
+                    path = _Link([cub]) if cub is not None else None
                 if path is None and arc_to_stem and prm.medial_joints:
                     path = self.medial_arm(e1, s2)  # ось по настоящей середине контура
                 if path is None and arc_to_stem:
@@ -3069,6 +3658,8 @@ class _Connector:
                 self.joints.append(j)
             else:
                 self.stretch_target(s2, X)
+                if e2 is not None:
+                    e2.used = True
                 self.joints.append(Joint("T", X, [e1.s, s2], sup))
 
     def stretch_target(self, s2: Stroke, X: Pt) -> None:
@@ -3084,11 +3675,369 @@ class _Connector:
             s2.axis.insert(0, line_cubic(X, p0))
             s2.tags.insert(0, "ext")
 
+    def _cap_through_line_junctions(self, ends: List[End]) -> bool:
+        """Продлевает прямую стойку через T-развилку до её настоящего торца.
+
+        Иногда конец измеренной прямой совпадает с концом боковой дуги. Если считать
+        его обычным свободным концом, планировщик тратит его на T и отрезает саму стойку
+        в месте ответвления. Здесь проверяется, что по касательной прямой ещё есть
+        существенный участок материала до торцевого контура. Тогда прямая продлевается
+        до контура, а T-развилка регистрируется в старой точке без изменения геометрии дуги.
+        Плавное G1-продолжение не трогаем.
+        """
+        changed = False
+        cos_cap = math.cos(math.radians(50.0))
+        for line_end in ends:
+            if line_end.s.kind != "line" or line_end.terminal:
+                continue
+            arc_matches = []
+            for arc_end in ends:
+                if arc_end.s.kind != "arc" or arc_end.terminal or arc_end.s is line_end.s:
+                    continue
+                tol = max(2.0, 0.08 * min(line_end.w, arc_end.w))
+                if dist(line_end.pos, arc_end.pos) > tol:
+                    continue
+                # Если концы продолжают друг друга по касательной, это G1, а не T.
+                continuation = abs(angle_deg(line_end.t,
+                                             (-arc_end.t[0], -arc_end.t[1])))
+                if continuation <= self.G1_DEG:
+                    continue
+                arc_matches.append(arc_end)
+            if not arc_matches:
+                continue
+
+            hit = self.ahead(line_end.pos, line_end.t)
+            if hit is None or self.prm.cap_factor <= 0:
+                continue
+            if not (max(self.prm.term_factor, 0.45) * line_end.w < hit[0]
+                    <= max(self.prm.cap_factor, self.prm.term_factor) * line_end.w):
+                continue
+            n = hit[1].normal(hit[2])
+            near_convex = any(v.kind == "convex" and dist(v.pos, hit[3]) <= 0.8 * line_end.w
+                              for v in self.a.vertices)
+            if (-(line_end.t[0] * n[0] + line_end.t[1] * n[1]) < cos_cap
+                    or not near_convex or not self.seg_inside(line_end.pos, hit[3], 3)):
+                continue
+
+            old_pos = line_end.pos
+            self.extend(line_end, hit[3], "cap")
+            self.record_cap(line_end, hit)
+            line_end.pos = hit[3]
+            line_end.terminal = True
+            line_end.mark = "terminal"
+            for arc_end in arc_matches:
+                # Фиксируем существующую геометрическую развилку: вершину не создаём,
+                # ось дуги не двигаем и не подгоняем к пересечению касательных.
+                arc_end.terminal = True
+                arc_end.mark = "terminal"
+                support = self.support(old_pos, line_end.w, arc_end.w, 1.0)
+                self.joints.append(Joint("T", old_pos, [arc_end.s, line_end.s], support))
+            changed = True
+        if changed:
+            self.polys = {id(s): _axis_poly(s) for s in self.strokes}
+        return changed
+
+    def _cap_consumed_t_stems(self, ends: List[End]) -> bool:
+        """Продлевает прямую стойку через T-развилку, если её конечный узел был занят дугой.
+
+        В отличие от свободного конца, конец прямой может быть помечен used=True самим
+        соединением T. Это не должно обрывать сквозную стойку: если по её направлению
+        внутри материала остаётся участок до видимого торца, он достраивается, а точка T
+        остаётся на прежнем месте.
+        """
+        changed = False
+        cos_cap = math.cos(math.radians(50.0))
+        for e in ends:
+            if not e.used or e.s.kind != "line" or e.terminal:
+                continue
+            # Конец должен быть именно узлом T между прямой стойкой и дуговым штрихом.
+            is_t_branch = any(
+                j.kind == "T"
+                and any(s is e.s for s in j.strokes)
+                and any(s.kind == "arc" for s in j.strokes if s is not e.s)
+                and dist(e.pos, j.pos) <= max(2.0, 0.08 * e.w)
+                for j in self.joints
+            )
+            if not is_t_branch:
+                continue
+            hit = self.ahead(e.pos, e.t)
+            if hit is None or self.prm.cap_factor <= 0:
+                continue
+            if not (0.05 * e.w < hit[0]
+                    <= max(self.prm.cap_factor, self.prm.term_factor) * e.w):
+                continue
+            n = hit[1].normal(hit[2])
+            near_convex = any(
+                v.kind == "convex" and dist(v.pos, hit[3]) <= 0.8 * e.w
+                for v in self.a.vertices
+            )
+            if (-(e.t[0] * n[0] + e.t[1] * n[1]) < cos_cap
+                    or not near_convex
+                    or not self.seg_inside(e.pos, hit[3], 3)):
+                continue
+            self.extend(e, hit[3], "cap")
+            self.record_cap(e, hit)
+            e.pos = hit[3]
+            e.terminal = True
+            e.mark = "cap"
+            changed = True
+        if changed:
+            self.polys = {id(s): _axis_poly(s) for s in self.strokes}
+        return changed
+
+    def _smooth_medial_axes(self) -> int:
+        """Аккуратно сглаживает внутренние колебания осей, созданных по срединной трассе.
+
+        Перестраиваются только открытые криволинейные штрихи, содержащие medial/bridge
+        сегменты. Концы, их касательные и топология стыков фиксированы. Новая цепочка
+        принимается только при ограниченном двустороннем отклонении от старой, полном
+        нахождении внутри материала и уменьшении изгибной энергии.
+        """
+        changed = 0
+        for stroke in self.strokes:
+            if (stroke.closed or stroke.kind != "arc" or len(stroke.axis) < 2
+                    or not any(tag in ("mid", "bridge") for tag in stroke.tags)):
+                continue
+            old_axis = list(stroke.axis)
+            old_tags = list(stroke.tags)
+            widths = sorted(w for _p, w in stroke.prof if w > 1e-6)
+            width_ref = widths[len(widths) // 2] if widths else max(stroke.w_mean, 1.0)
+            # Допуск не превышает 3% типичной местной толщины и абсолютный предел 5 units.
+            tol = max(0.75, min(5.0, 0.03 * width_ref))
+
+            old_poly: List[Pt] = []
+            for c in old_axis:
+                n = max(12, min(96, int(math.ceil(_cubic_len(c) / max(2.0, 0.045 * width_ref)))))
+                part = flatten(c, n)
+                if old_poly and dist(old_poly[-1], part[0]) < 1e-6:
+                    part = part[1:]
+                old_poly.extend(part)
+            if len(old_poly) < 6:
+                continue
+
+            t0 = end_tangents(old_axis[0])[0]
+            t1 = end_tangents(old_axis[-1])[1]
+            candidate = _fit_path(old_poly, t0, t1, tol)
+            if not candidate:
+                continue
+            new_poly: List[Pt] = []
+            for c in candidate:
+                n = max(24, min(128, int(math.ceil(_cubic_len(c) / max(1.5, 0.025 * width_ref)))))
+                part = flatten(c, n)
+                if new_poly and dist(new_poly[-1], part[0]) < 1e-6:
+                    part = part[1:]
+                new_poly.extend(part)
+
+            # Фиксируем терминальные узлы и не допускаем сглаживания через вырез.
+            if dist(candidate[0][0], old_axis[0][0]) > 1e-5 or dist(candidate[-1][3], old_axis[-1][3]) > 1e-5:
+                continue
+            max_old_to_new = max(dist_to_polyline(q, new_poly) for q in old_poly)
+            max_new_to_old = max(dist_to_polyline(q, old_poly) for q in new_poly)
+            if max(max_old_to_new, max_new_to_old) > 1.25 * tol:
+                continue
+            if not all(self.inside(q) for q in new_poly[1:-1]):
+                continue
+            old_energy = self._bend_energy(old_poly)
+            new_energy = self._bend_energy(new_poly)
+            if new_energy >= old_energy * 0.98:
+                continue
+
+            # Сохраняем концевые типы сегментов для дальнейшего редактирования/экспорта;
+            # новые внутренние участки помечаем как построенные по средней линии.
+            new_tags = ["mid"] * len(candidate)
+            if len(candidate) > 1:
+                new_tags[0] = old_tags[0]
+                new_tags[-1] = old_tags[-1]
+            elif old_tags[0] == "fit" or old_tags[-1] == "fit":
+                new_tags[0] = "fit"
+            else:
+                new_tags[0] = old_tags[0]
+            stroke.axis = candidate
+            stroke.tags = new_tags
+            changed += 1
+        if changed:
+            self.polys = {id(s): _axis_poly(s) for s in self.strokes}
+        return changed
+
+    # --- выравнивание кривизны осей у стыков (v23) ---------------------------------------------
+    def _fair_axes(self) -> int:
+        """Убирает зигзаги кривизны, S-изгибы и тугие завитки осей у стыков штрихов.
+
+        Ось режется на группы между закреплёнными узлами: концы штриха, места, где на ось садятся
+        другие штрихи или лежит узел стыка, и настоящие углы (излом касательной больше corner_deg).
+        Внутри группы угол наклона касательной выравнивается сплайном (см. _fair_polyline). Положение
+        и касательные в закреплённых узлах не меняются. Результат принимается только если ось
+        стала заметно ровнее, сдвиг нигде не превысил fair_tol местных толщин, ось осталась внутри
+        материала и не получила новых пересечений с другими осями.
+        """
+        prm = self.prm
+        if not prm.fair_axes or prm.fair_tol <= 0 or prm.fair_len <= 0:
+            return 0
+        changed = 0
+        for s in self.strokes:
+            try:
+                if self._fair_stroke(s):
+                    changed += 1
+            except Exception:  # выравнивание: необязательная косметика, ошибка не должна ронять разбор буквы
+                continue
+        if changed:
+            self.polys = {id(s): _axis_poly(s) for s in self.strokes}
+        return changed
+
+    def _fair_stroke(self, s: Stroke, corner_deg: float = 25.0) -> bool:
+        prm = self.prm
+        if s.closed or not s.axis:
+            return False
+        if len(s.axis) == 1 and is_flat(s.axis[0], 0.05):
+            return False
+        chain, tags = list(s.axis), list(s.tags or ["fit"] * len(s.axis))
+        if len(tags) != len(chain):
+            tags = (tags + ["fit"] * len(chain))[:len(chain)]
+        ws = sorted(w for _p, w in s.prof if w > 1e-6)
+        w_ref = ws[len(ws) // 2] if ws else max(s.w_mean, 1.0)
+        # --- закреплённые места на оси: узлы стыков и концы других осей, лежащие на этой оси
+        # G1 не закрепляем: его точка лишь середина между концами двух осей, а концы и так на месте.
+        cand: List[Pt] = [j.pos for j in self.joints if j.kind != "G1" and any(t is s for t in j.strokes)]
+        for s2 in self.strokes:
+            if s2 is not s and s2.axis:
+                cand.append(s2.axis[0][0])
+                cand.append(s2.axis[-1][3])
+        inner: Dict[int, List[float]] = {}
+        pin_pts: List[Pt] = []
+        for X in cand:
+            best = (1e18, 0, 0.0)
+            for ci, c in enumerate(chain):
+                d, _q, t = _cubic_nearest_param(c, X)  # возвращает (расстояние, точка, t)
+                if d < best[0]:
+                    best = (d, ci, t)
+            d, ci, t = best
+            if d > 1.5:
+                continue
+            pin_pts.append(X)
+            c = chain[ci]
+            if dist(X, c[0]) >= 1.0 and dist(X, c[3]) >= 1.0 and 0.002 < t < 0.998:
+                inner.setdefault(ci, []).append(t)
+        # --- режем кубики в закреплённых местах
+        cut: List[Cubic] = []
+        cut_tags: List[str] = []
+        for ci, c in enumerate(chain):
+            ts = sorted(set(inner.get(ci, [])))
+            rest, t_prev = c, 0.0
+            for t in ts:
+                a_, b_ = split_cubic(rest, (t - t_prev) / (1.0 - t_prev))
+                cut.append(a_)
+                cut_tags.append(tags[ci])
+                rest, t_prev = b_, t
+            cut.append(rest)
+            cut_tags.append(tags[ci])
+        chain, tags = cut, cut_tags
+        n = len(chain)
+        hard = {0, n}
+        for i in range(1, n):
+            node = chain[i][0]
+            if any(dist(node, X) < 1.5 for X in pin_pts):
+                hard.add(i)
+                continue
+            ta = end_tangents(chain[i - 1])[1]
+            tb = end_tangents(chain[i])[0]
+            if abs(angle_deg(ta, tb)) > corner_deg:
+                hard.add(i)
+        idx = sorted(hard)
+        h = max(1.5, min(5.0, 0.035 * w_ref))
+        lam = (prm.fair_len * w_ref / (2.0 * math.pi * h)) ** 4
+        others = [self.polys[id(o)] for o in self.strokes if o is not s and id(o) in self.polys]
+        new_chain: List[Cubic] = []
+        new_tags: List[str] = []
+        any_change = False
+        for g0, g1 in zip(idx, idx[1:]):
+            grp, gtags = chain[g0:g1], tags[g0:g1]
+            res = self._fair_group(s, grp, gtags, w_ref, h, lam, others)
+            if res is None:
+                new_chain.extend(grp)
+                new_tags.extend(gtags)
+            else:
+                new_chain.extend(res[0])
+                new_tags.extend(res[1])
+                any_change = True
+        if not any_change:
+            return False
+        s.axis, s.tags = new_chain, new_tags
+        return True
+
+    def _fair_group(self, s: Stroke, grp: List[Cubic], gtags: List[str], w_ref: float, h: float,
+                    lam: float, others: List[List[Pt]]) -> Optional[Tuple[List[Cubic], List[str]]]:
+        prm = self.prm
+        poly: List[Pt] = []
+        for c in grp:
+            part = flatten(c, max(6, int(math.ceil(_cubic_len(c) / 1.0))))
+            if poly and dist(poly[-1], part[0]) < 1e-6:
+                part = part[1:]
+            poly.extend(part)
+        L = sum(dist(p, q) for p, q in zip(poly, poly[1:]))
+        N = int(round(L / h))
+        if N < 12:
+            return None
+        P = _resample_open(poly, N)
+        t0 = end_tangents(grp[0])[0]
+        t1 = end_tangents(grp[-1])[1]
+        # Ограничение сдвига: по нормали к исходной оси не больше fair_tol местных толщин.
+        wl = [min(_width_at(s, q), w_ref) for q in P]  # не больше медианной толщины: у контрастных шрифтов утолщения иначе дают слишком большой допуск
+        nrm: List[Pt] = []
+        for i in range(N + 1):
+            a_, b_ = P[max(0, i - 1)], P[min(N, i + 1)]
+            u = vunit(vsub(b_, a_)) or (1.0, 0.0)
+            nrm.append((-u[1], u[0]))
+
+        def worst(Qx: List[Pt]) -> float:
+            r = 0.0
+            for i in range(1, N):
+                dx, dy = Qx[i][0] - P[i][0], Qx[i][1] - P[i][1]
+                r = max(r, abs(dx * nrm[i][0] + dy * nrm[i][1]) / max(1e-6, prm.fair_tol * wl[i]))
+            return r
+
+        # Если сдвиг упирается в допуск, длина выравнивания уменьшается: мелкие волны убираются
+        # целиком, а крупная форма остаётся нетронутой (пропорциональное ослабление оставляло бы
+        # часть дрожания).
+        Q = None
+        st0 = st1 = (0.0, 0.0, 0)
+        for k in range(8):
+            Qk, st0, st1 = _fair_polyline(P, t0, t1, lam * (0.8 ** (4 * k)))
+            if worst(Qk) <= 1.0:
+                Q = Qk
+                break
+        if Q is None:
+            return None
+        # Принимаем, только если ось заметно ровнее и выравнивание не создало ничего нового:
+        # ни более острого поворота, ни лишних S-изгибов.
+        if st0[0] < 1e-4 or st1[0] > 0.8 * st0[0] or st1[1] > 1.02 * st0[1] or st1[2] > st0[2]:
+            return None
+        if not all(self.inside(q) for q in Q[1:-1]):
+            return None
+        fit = _fit_path(Q, t0, t1, max(0.8, min(1.8, 0.01 * w_ref)))
+        if not fit or dist(fit[0][0], grp[0][0]) > 1e-5 or dist(fit[-1][3], grp[-1][3]) > 1e-5:
+            return None
+        new_poly: List[Pt] = []
+        for c in fit:
+            part = flatten(c, max(8, int(math.ceil(_cubic_len(c) / 2.0))))
+            if new_poly and dist(new_poly[-1], part[0]) < 1e-6:
+                part = part[1:]
+            new_poly.extend(part)
+        if _count_crossings(new_poly, others) > _count_crossings(poly, others):
+            return None
+        out_tags: List[str] = []
+        for c in fit:
+            mid = bez_pt(c, 0.5)
+            k = min(range(len(grp)), key=lambda q: dist(mid, bez_pt(grp[q], 0.5)))
+            out_tags.append(gtags[k])
+        return fit, out_tags
+
     def run(self):
         prm = self.prm
+        self._medial_join_targets.clear()
         self.bridge_gaps()
         self.polys = {id(s): _axis_poly(s) for s in self.strokes}
         ends = self.make_ends()
+        self._cap_through_line_junctions(ends)
         for _ in range(2):  # сквозные штрихи: угол L с ними заменяется на T
             changed = False
             for c in self.candidates(ends, strict_corner=False):  # сквозные штрихи ищем по всем углам
@@ -3098,12 +4047,28 @@ class _Connector:
                 r1, r2 = self.remaining(e1), self.remaining(e2)
                 t1 = r1 > 1.0 * e2.w + 0.35 * e1.w
                 t2 = r2 > 1.0 * e1.w + 0.35 * e2.w
+                if prm.through_exact:
+                    # материал за углом сверх естественного выступа (полтолщины другого штриха, у острого угла больше)
+                    sn = max(c[7], 0.35)
+                    t1 = t1 and (r1 - dist(e1.pos, c[4])) > 0.5 * e2.w / sn + 0.35 * e1.w
+                    t2 = t2 and (r2 - dist(e2.pos, c[4])) > 0.5 * e1.w / sn + 0.35 * e2.w
                 for e, mine, other, rem in ((e1, t1, t2, r1), (e2, t2, t1, r2)):
                     if mine and not other and not e.terminal and self.through_extend(e, rem):
                         changed = True
             if not changed:
                 break
             self.polys = {id(s): _axis_poly(s) for s in self.strokes}
+        # Отмечаем стойки, к которым подходит ещё одна отдельная дуга. Это
+        # позволяет отличить внутренний рукав многодугового глифа (m, B, R)
+        # от одиночного замкнутого контура с хвостом (Q) или обычного угла.
+        self._multi_arm_t_targets = {}
+        for c in self.candidates(ends, allow_beyond=True):
+            if c[0] == "T" and c[5] is not None and c[5].kind == "line" and c[2].s.kind == "arc":
+                side_value = self._signed_side_of_line(c[2].pos, c[5])
+                # Почти нулевое смещение не задаёт надёжную сторону стойки.
+                if abs(side_value) >= 0.05 * max(c[5].w_mean, 1.0):
+                    side = 1 if side_value > 0.0 else -1
+                    self._multi_arm_t_targets.setdefault(id(c[5]), []).append((id(c[2].s), side))
         cands = self.candidates(ends)
         banned: set = set()
         plan = self.plan(cands, banned, ends)
@@ -3124,31 +4089,61 @@ class _Connector:
             # T за концом прямой цели берём только теперь: к этому времени перекладины и стойки достроены,
             # и у конца есть выбор получше диагонали к ближайшему торцу
             cands2 = [c for c in self.candidates(rest, allow_beyond=True) if c[0] == "T"]
+            # Если один рукав уже вошёл по средней линии в прямую стойку,
+            # второй рукав того же узла должен продолжить вход в эту же стойку.
+            # Не позволяем более короткому T на соседнюю дугу перехватить конец:
+            # иначе дуги соединяются друг с другом, а вертикальная стойка остаётся
+            # короче нужного и получается ложная диагональная топология.
+            preferred_line_targets = {
+                id(c[2]): id(c[5])
+                for c in cands2
+                if c[5] is not None and c[5].kind == "line"
+                and id(c[5]) in self._medial_join_targets
+            }
+            if preferred_line_targets:
+                cands2 = [
+                    c for c in cands2
+                    if id(c[2]) not in preferred_line_targets
+                    or (c[5] is not None and id(c[5]) == preferred_line_targets[id(c[2])])
+                ]
             plan2 = self.plan(cands2, set(), ends)
             if not plan2:
                 break
             self.apply_plan(plan2, ends)
+        # T-стык может занять конец прямой стойки, хотя она продолжается внутри материала.
+        # Возвращаем стойке сквозную геометрию до торца, не перемещая сам узел T.
+        self._cap_consumed_t_stems(ends)
         # свободные концы: достраиваем до торца, который виден в контуре
         cos_cap = math.cos(math.radians(50))
         for e in ends:
             if e.used:
                 continue
-            if e.terminal:
-                e.mark = "terminal"
+            if e.terminal and not (prm.cap_terminal and e.s.kind == "line"):
+                e.mark = "terminal"  # торец дуги (e, a, s): ось кончается там, где кончается штрих
                 continue
             h = self.ahead(e.pos, e.t)
-            if h is not None and prm.cap_factor > 0 and 0.05 * e.w < h[0] <= prm.cap_factor * e.w:
+            if h is not None and prm.cap_factor > 0 and 0.05 * e.w < h[0] <= max(prm.cap_factor, prm.term_factor) * e.w:
                 n = h[1].normal(h[2])
                 near_convex = any(v.kind == "convex" and dist(v.pos, h[3]) <= 0.8 * e.w for v in self.a.vertices)
                 if -(e.t[0] * n[0] + e.t[1] * n[1]) >= cos_cap and near_convex:
+                    # Конец оси только обрезается по настоящей границе контура.
+                    # Близость конца другой оси не является основанием создавать L-стык:
+                    # такое соединение меняет топологию и может изломать обе оси.
                     self.extend(e, h[3], "cap")
                     self.record_cap(e, h)
                     e.mark = "cap"
                     continue
-            e.mark = "open"
+            e.mark = "terminal" if e.terminal else "open"
         self.merge_nodes()
         self.polys = {id(s): _axis_poly(s) for s in self.strokes}
         self.crossings()
+        if prm.link_parts:
+            self.link_components()
+            self.polys = {id(s): _axis_poly(s) for s in self.strokes}
+        # Сглаживаем только трассируемые срединные оси; концы и найденные стыки остаются на месте.
+        self._smooth_medial_axes()
+        # Затем выравниваем кривизну у стыков: контур гладкий, и ось не должна «ходить волной».
+        self._fair_axes()
         for s in self.strokes:
             s.length = sum(_cubic_len(c) for c in s.axis)
         self.a.joints = self.joints
@@ -3194,6 +4189,69 @@ class _Connector:
         else:
             axis[0] = new
 
+    def link_components(self) -> None:
+        """Буква распалась на части, не связанные узлами (у k ножки сходятся в узел, но не соединены со стойкой):
+        меньшая часть соединяется с ближайшей осью другой части. Звено: прямой отрезок от узла части до оси,
+        он лежит в материале и не длиннее 1.5 толщины. Если такого отрезка нет, части остаются как есть."""
+        prm = self.prm
+        for _ in range(3):
+            idx = {id(s): i for i, s in enumerate(self.strokes)}
+            parent = list(range(len(self.strokes)))
+
+            def find(i: int) -> int:
+                while parent[i] != i:
+                    parent[i] = parent[parent[i]]
+                    i = parent[i]
+                return i
+
+            for j in self.joints:
+                ids = [idx[id(s)] for s in j.strokes if id(s) in idx]
+                for k in ids[1:]:
+                    parent[find(ids[0])] = find(k)
+            comps: Dict[int, List[Stroke]] = {}
+            for i, s in enumerate(self.strokes):
+                comps.setdefault(find(i), []).append(s)
+            if len(comps) < 2:
+                return
+            clen = {r: sum(sum(_cubic_len(c) for c in s.axis) for s in ss) for r, ss in comps.items()}
+            best = None  # (длина, P, Q, штрих узла, штрих цели)
+            for r, ss in comps.items():
+                if r == max(clen, key=clen.get):
+                    continue
+                nodes = []  # узлы части (углы и развилки): к ним, а не к свободным концам, крепится звено
+                for j in self.joints:
+                    if j.kind not in ("L", "Y"):
+                        continue
+                    for s in j.strokes:
+                        if any(s is t for t in ss):
+                            for pt in (s.axis[0][0], s.axis[-1][3]):
+                                if dist(pt, j.pos) <= 1.5:
+                                    nodes.append((j.pos, s))
+                            break
+                for P, sP in nodes:
+                    for r2, ss2 in comps.items():
+                        if r2 == r:
+                            continue
+                        for s2 in ss2:
+                            poly = self.polys[id(s2)]
+                            for a_, b_ in zip(poly, poly[1:]):
+                                Q = _nearest_on_segment(P, a_, b_)
+                                d = dist(P, Q)
+                                lim = 1.5 * max(sP.w_mean, s2.w_mean)
+                                if 0.05 < d <= lim and (best is None or d < best[0]) and self.seg_inside(P, Q, 3):
+                                    best = (d, P, Q, sP, s2)
+            if best is None:
+                return
+            d, P, Q, sP, s2 = best
+            # звено дописывается к тому концу оси штриха, где лежит узел
+            if dist(P, sP.axis[-1][3]) <= dist(P, sP.axis[0][0]):
+                sP.axis.append(line_cubic(P, Q))
+                sP.tags.append("ext")
+            else:
+                sP.axis.insert(0, line_cubic(Q, P))
+                sP.tags.insert(0, "ext")
+            self.joints.append(Joint("T", Q, [sP, s2], 1.0))
+
     def merge_nodes(self) -> None:
         """Узлы L, T, Y и концы осей, подходящие к ним, ближе prm.node_merge толщины сливаются в один узел.
         Без этого у Y, К, ж две ветви садятся в точки в нескольких единицах друг от друга (два узла вместо одного).
@@ -3209,8 +4267,10 @@ class _Connector:
         def dm_of(*strokes) -> float:
             return prm.node_merge * max(max(s.w_mean for s in strokes), 1.0)
 
-        # кластеры узлов по близости
+        # Полная связь (complete-link), а не транзитивная цепочка A-B-C:
+        # все узлы двух объединяемых групп должны быть попарно достаточно близки.
         parent = list(range(len(js)))
+        members: Dict[int, List[int]] = {i: [i] for i in range(len(js))}
 
         def find(i: int) -> int:
             while parent[i] != i:
@@ -3218,13 +4278,29 @@ class _Connector:
                 i = parent[i]
             return i
 
-        for i in range(len(js)):
-            for k in range(i + 1, len(js)):
-                if dist(js[i].pos, js[k].pos) <= dm_of(*(js[i].strokes + js[k].strokes)):
-                    parent[find(i)] = find(k)
+        pairs = sorted((dist(js[i].pos, js[k].pos), i, k)
+                       for i in range(len(js)) for k in range(i + 1, len(js)))
+        for _distance, i, k in pairs:
+            ri, rk = find(i), find(k)
+            if ri == rk:
+                continue
+            left, right = members[ri], members[rk]
+            valid = True
+            for ai in left:
+                for bi in right:
+                    limit = dm_of(*(js[ai].strokes + js[bi].strokes))
+                    if dist(js[ai].pos, js[bi].pos) > limit:
+                        valid = False
+                        break
+                if not valid:
+                    break
+            if valid:
+                parent[rk] = ri
+                members[ri] = left + right
+                del members[rk]
         groups: Dict[int, List[int]] = {}
-        for i in range(len(js)):
-            groups.setdefault(find(i), []).append(i)
+        for root, idxs in members.items():
+            groups[find(root)] = idxs
         dead: List[Joint] = []
         for idxs in groups.values():
             members = [js[i] for i in idxs]
@@ -4366,6 +5442,51 @@ from PySide6.QtWidgets import (  # noqa: E402
     QWidget,
 )
 
+class LocaleManager:
+    """Интерфейсные переводы. Русский встроен; остальные каталоги загружаются из JSON рядом со скриптом."""
+
+    def __init__(self):
+        self.language = "ru"
+        self.languages = {
+            "ru": "Русский", "en": "English", "fr": "Français", "de": "Deutsch",
+            "es": "Español", "it": "Italiano", "zh": "简体中文", "ko": "한국어", "ja": "日本語",
+        }
+        self.translations = {}
+        self._load_external()
+
+    def _load_external(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "strokelab_languages.json")
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            labels = data.get("languages", {})
+            self.languages.update({k: v for k, v in labels.items() if k in self.languages and isinstance(v, str)})
+            raw = data.get("translations", {})
+            if isinstance(raw, dict):
+                self.translations = {k: v for k, v in raw.items() if isinstance(v, dict)}
+        except (OSError, json.JSONDecodeError, TypeError):
+            # Русский интерфейс продолжит работать и без внешнего файла переводов.
+            self.translations = {}
+
+    def tr(self, source: str) -> str:
+        if self.language == "ru":
+            return source
+        localized = self.translations.get(self.language, {})
+        english = self.translations.get("en", {})
+        return localized.get(source, english.get(source, source))
+
+    def set_language(self, code: str):
+        if code in self.languages:
+            self.language = code
+
+
+LOCALE = LocaleManager()
+
+
+def tr(source: str) -> str:
+    return LOCALE.tr(source)
+
+
 VERTEX_NAMES = {
     "convex": "выпуклый угол",
     "concave": "вогнутый угол",
@@ -4601,7 +5722,7 @@ class GlyphCanvas(QWidget):
         if a is None:
             p.setPen(QColor(130, 130, 130))
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
-                       "Откройте шрифт (Ctrl+O) или перетащите .otf в окно")
+                       tr("Откройте шрифт (Ctrl+O) или перетащите .otf в окно"))
             return
         L = self.layers
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -4908,12 +6029,11 @@ class PreviewPanel(QWidget):
         self._chars = ""
         v = QVBoxLayout(self)
         top = QHBoxLayout()
-        top.addWidget(QLabel("Контрольные буквы:"))
+        top.addWidget(QLabel(tr("Контрольные буквы:")))
         self.edit = QLineEdit("bdnagkxHRSeЖ")
-        self.edit.setToolTip("Буквы, которые показываются одновременно. Подберите разные по типу: "
-                             "с кривыми и только с прямыми, со стыками арки и стойки, с диагоналями.")
+        self.edit.setToolTip(tr("Буквы, которые показываются одновременно. Подберите разные по типу: с кривыми и только с прямыми, со стыками арки и стойки, с диагоналями."))
         self.edit.editingFinished.connect(self.refresh)
-        btn = QPushButton("Обновить")
+        btn = QPushButton(tr("Обновить"))
         btn.clicked.connect(lambda _=False: self.refresh())
         top.addWidget(self.edit, 1)
         top.addWidget(btn)
@@ -4969,13 +6089,13 @@ class PreviewPanel(QWidget):
     def refresh(self):
         main = self.main
         if main.store is None:
-            self.status.setText("Сначала откройте шрифт.")
+            self.status.setText(tr("Сначала откройте шрифт."))
             return
         if self.edit.text() != self._chars or not self.cells:
             self._rebuild()
         self._gen += 1
         self._queue = list(range(len(self.cells)))
-        self.status.setText(f"Пересчёт: {len(self.cells)} букв…")
+        self.status.setText(tr("Пересчёт: {count} букв…").format(count=len(self.cells)))
         gen = self._gen
         QTimer.singleShot(0, lambda: self._step(gen))
 
@@ -4984,7 +6104,7 @@ class PreviewPanel(QWidget):
             return  # настройки изменились раньше, чем закончился пересчёт: он уже не нужен
         main = self.main
         if not self._queue:
-            self.status.setText(f"Букв: {len(self.cells)}. Настройки применены к каждой по её классу.")
+            self.status.setText(tr("Букв: {count}. Настройки применены к каждой по её классу.").format(count=len(self.cells)))
             return
         _wrap, title, cv, ch, name = self.cells[self._queue.pop(0)]
         try:
@@ -4993,11 +6113,11 @@ class PreviewPanel(QWidget):
             cv.set_analysis(a, main.store.ascent, main.store.descent, True)
             c = a.counts()
             cover = a.scores.get("cover")
-            title.setText(f"{ch}   {'прямые' if a.glyph_class == 'straight' else 'кривые'}   "
-                          f"штрихов {c['s_line'] + c['s_arc']}   "
-                          + (f"{cover * 100:.0f}%" if cover is not None else ""))
+            title.setText(tr("{glyph}   {kind}   штрихов {strokes}   {cover}").format(
+                glyph=ch, kind=tr('прямые' if a.glyph_class == 'straight' else 'кривые'),
+                strokes=c['s_line'] + c['s_arc'], cover=(f"{cover * 100:.0f}%" if cover is not None else "")))
         except Exception as ex:
-            title.setText(f"{ch}: ошибка {ex}")
+            title.setText(tr("{glyph}: ошибка {error}").format(glyph=ch, error=ex))
         QTimer.singleShot(0, lambda: self._step(gen))
 
 
@@ -5006,14 +6126,14 @@ class ExportDialog(QDialog):
 
     def __init__(self, parent, mode: str, thin_ratio: float):
         super().__init__(parent)
-        self.setWindowTitle("Сохранение в OTF")
+        self.setWindowTitle(tr("Сохранение в OTF"))
         self.setMinimumWidth(480)
         form = QFormLayout(self)
         self.cb_mode = QComboBox()
-        self.cb_mode.addItems(["Оси", "Тонкое начертание"])
+        self.cb_mode.addItems([tr("Оси"), tr("Тонкое начертание")])
         self.cb_mode.setCurrentIndex(0 if mode == "axes" else 1)
         self.cb_thin = QComboBox()
-        self.cb_thin.addItems(["Доля от исходной толщины", "Одинаковая толщина всех штрихов"])
+        self.cb_thin.addItems([tr("Доля от исходной толщины"), tr("Одинаковая толщина всех штрихов")])
         self.sp_ratio = QDoubleSpinBox()
         self.sp_ratio.setRange(0.05, 1.0)
         self.sp_ratio.setSingleStep(0.05)
@@ -5022,55 +6142,47 @@ class ExportDialog(QDialog):
         self.sp_abs = QDoubleSpinBox()
         self.sp_abs.setRange(1.0, 400.0)
         self.sp_abs.setValue(40.0)
-        self.sp_abs.setSuffix(" ед.")
+        self.sp_abs.setSuffix(tr(" ед."))
         self.sp_axis = QDoubleSpinBox()
         self.sp_axis.setRange(1.0, 100.0)
         self.sp_axis.setValue(10.0)
-        self.sp_axis.setSuffix(" ед.")
+        self.sp_axis.setSuffix(tr(" ед."))
         self.cb_axis_style = QComboBox()
-        self.cb_axis_style.addItems(["Центральные линии (без расширения)", "Узкие залитые ленты (как раньше)"])
+        self.cb_axis_style.addItems([tr("Центральные линии (без расширения)"), tr("Узкие залитые ленты (как раньше)")])
         self.cb_axis_style.setCurrentIndex(1)  # сохраняем прежнее поведение по умолчанию
-        self.cb_axis_style.setToolTip(
-            "Центральные линии записываются в CFF CharString без построения лент. "
-            "Прямые оси остаются одиночными; кривые проходят назад по той же геометрии, "
-            "чтобы автоматическое замыкание CFF не создавало хорду. "
-            "Режим предназначен для редактирования путей в редакторе шрифтов."
-        )
+        self.cb_axis_style.setToolTip(tr("Центральные линии записываются в CFF CharString без построения лент. Прямые оси остаются одиночными; кривые проходят назад по той же геометрии, чтобы автоматическое замыкание CFF не создавало хорду. Режим предназначен для редактирования путей в редакторе шрифтов."))
         self.sp_fit = QDoubleSpinBox()
         self.sp_fit.setRange(0.1, 5.0)
         self.sp_fit.setSingleStep(0.1)
         self.sp_fit.setValue(0.8)
-        self.sp_fit.setSuffix(" ед.")
-        self.cb_pathops = QCheckBox("Объединять наложения (skia-pathops)")
+        self.sp_fit.setSuffix(tr(" ед."))
+        self.cb_pathops = QCheckBox(tr("Объединять наложения (skia-pathops)"))
         self.cb_pathops.setChecked(HAVE_PATHOPS)
         self.cb_pathops.setEnabled(HAVE_PATHOPS)
         if not HAVE_PATHOPS:
-            self.cb_pathops.setToolTip("Нужен пакет skia-pathops:  pip install skia-pathops\n"
-                                       "Без него ленты штрихов остаются отдельными перекрывающимися контурами.")
+            self.cb_pathops.setToolTip(tr("Нужен пакет skia-pathops:  pip install skia-pathops\nБез него ленты штрихов остаются отдельными перекрывающимися контурами."))
         self.ed_suffix = QLineEdit(" Axes" if mode == "axes" else " Thin")
-        self.ed_suffix.setToolTip("Добавляется к названию шрифта, чтобы файл не конфликтовал с исходным.")
-        self.cb_keep = QCheckBox("Глифы без найденных штрихов оставить как в исходном шрифте")
+        self.ed_suffix.setToolTip(tr("Добавляется к названию шрифта, чтобы файл не конфликтовал с исходным."))
+        self.cb_keep = QCheckBox(tr("Глифы без найденных штрихов оставить как в исходном шрифте"))
         self.cb_keep.setChecked(True)
-        form.addRow("Что сохранять:", self.cb_mode)
-        form.addRow("Толщина тонкого начертания:", self.cb_thin)
-        form.addRow("   доля от исходной:", self.sp_ratio)
-        form.addRow("   одинаковая толщина штрихов:", self.sp_abs)
-        form.addRow("Представление осей:", self.cb_axis_style)
-        form.addRow("Ширина узкой ленты:", self.sp_axis)
-        form.addRow("Допуск подгонки кривых:", self.sp_fit)
+        form.addRow(tr("Что сохранять:"), self.cb_mode)
+        form.addRow(tr("Толщина тонкого начертания:"), self.cb_thin)
+        form.addRow(tr("   доля от исходной:"), self.sp_ratio)
+        form.addRow(tr("   одинаковая толщина штрихов:"), self.sp_abs)
+        form.addRow(tr("Представление осей:"), self.cb_axis_style)
+        form.addRow(tr("Ширина узкой ленты:"), self.sp_axis)
+        form.addRow(tr("Допуск подгонки кривых:"), self.sp_fit)
         form.addRow(self.cb_pathops)
-        form.addRow("Добавить к названию шрифта:", self.ed_suffix)
+        form.addRow(tr("Добавить к названию шрифта:"), self.ed_suffix)
         form.addRow(self.cb_keep)
-        info = QLabel("Параметры применяются ко всем глифам. Центральные линии записываются без расширения: "
-                      "это пути для редактора, а не корректное отображаемое начертание. "
-                      "Из-за отсутствия открытых контуров в CFF прямые оси записываются одиночными, "
-                      "а кривые возвращаются по себе назад, чтобы не создавать закрывающие хорды. "
-                      "Поддерживается OTF с контурами CFF; ширины и метрики сохраняются.")
+        info = QLabel(tr("Параметры применяются ко всем глифам. Центральные линии записываются без расширения: это пути для редактора, а не корректное отображаемое начертание. Из-за отсутствия открытых контуров в CFF прямые оси записываются одиночными, а кривые возвращаются по себе назад, чтобы не создавать закрывающие хорды. Поддерживается OTF с контурами CFF; ширины и метрики сохраняются."))
         info.setWordWrap(True)
         form.addRow(info)
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
+        btns.button(QDialogButtonBox.StandardButton.Ok).setText(tr("OK"))
+        btns.button(QDialogButtonBox.StandardButton.Cancel).setText(tr("Отмена"))
         form.addRow(btns)
         self.cb_mode.currentIndexChanged.connect(self._sync)
         self.cb_thin.currentIndexChanged.connect(self._sync)
@@ -5108,7 +6220,7 @@ class ExportDialog(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self, path: Optional[str] = None):
         super().__init__()
-        self.setWindowTitle("StrokeLab: общая ось, предсказание и сохранение")
+        self.setWindowTitle(tr("StrokeLab: общая ось, предсказание и экспорт"))
         self.resize(1440, 860)
         self.setAcceptDrops(True)
         self.store: Optional[FontStore] = None
@@ -5143,10 +6255,10 @@ class MainWindow(QMainWindow):
         return sp
 
     def _check(self, field_name, text, tip="") -> QCheckBox:
-        cb = QCheckBox(text)
+        cb = QCheckBox(tr(text))
         cb.setChecked(bool(getattr(self.profiles[self.edit_key], field_name)))
         if tip:
-            cb.setToolTip(tip)
+            cb.setToolTip(tr(tip))
         cb.toggled.connect(self.on_param_changed)
         self._bound.append((field_name, cb))
         return cb
@@ -5154,11 +6266,11 @@ class MainWindow(QMainWindow):
     def _add_rows(self, layout, rows):
         """rows: (поле Params, подпись, подсказка, min, max, шаг, суффикс, знаков)."""
         for field_name, text, tip, lo, hi, step, suffix, dec in rows:
-            lab = QLabel(text)
+            lab = QLabel(tr(text))
             lab.setWordWrap(True)
-            sp = self._spin(field_name, lo, hi, step, suffix, dec)
-            lab.setToolTip(tip)
-            sp.setToolTip(tip)
+            sp = self._spin(field_name, lo, hi, step, tr(suffix), dec)
+            lab.setToolTip(tr(tip))
+            sp.setToolTip(tr(tip))
             layout.addWidget(lab)
             layout.addWidget(sp)
 
@@ -5172,14 +6284,25 @@ class MainWindow(QMainWindow):
         left.setFixedWidth(290)
         lv = QVBoxLayout(left)
         lv.setContentsMargins(0, 0, 0, 0)
-        btn = QPushButton("Открыть шрифт…  (Ctrl+O)")
+        lang_row = QHBoxLayout()
+        lang_row.addWidget(QLabel(tr("Язык:")))
+        self.language_combo = QComboBox()
+        for code, label in LOCALE.languages.items():
+            self.language_combo.addItem(label, code)
+        current_lang_idx = self.language_combo.findData(LOCALE.language)
+        self.language_combo.setCurrentIndex(max(0, current_lang_idx))
+        self.language_combo.currentIndexChanged.connect(self.change_language)
+        lang_row.addWidget(self.language_combo, 1)
+        lv.addLayout(lang_row)
+
+        btn = QPushButton(tr("Открыть шрифт…  (Ctrl+O)"))
         btn.clicked.connect(self.open_dialog)
-        self.font_label = QLabel("Шрифт не загружен")
+        self.font_label = QLabel(tr("Шрифт не загружен"))
         self.font_label.setWordWrap(True)
         self.filter_edit = QLineEdit()
-        self.filter_edit.setPlaceholderText("Нужные буквы, например: Hbonaekx")
+        self.filter_edit.setPlaceholderText(tr("Нужные буквы, например: Hbonaekx"))
         self.filter_edit.textChanged.connect(self.on_filter)
-        self.cb_by_name = QCheckBox("искать по имени глифа (uni0416, a.sc …)")
+        self.cb_by_name = QCheckBox(tr("искать по имени глифа (uni0416, a.sc …)"))
         self.cb_by_name.toggled.connect(self.on_filter)
         self.view = QListView()
         self.view.setModel(self.model)
@@ -5205,8 +6328,8 @@ class MainWindow(QMainWindow):
         self.canvas.picked.connect(self.on_picked)
         self.preview = PreviewPanel(self)
         self.tabs = QTabWidget()
-        self.tabs.addTab(self.canvas, "Буква")
-        self.tabs.addTab(self.preview, "Сравнение букв")
+        self.tabs.addTab(self.canvas, tr("Буква"))
+        self.tabs.addTab(self.preview, tr("Сравнение букв"))
         self.tabs.currentChanged.connect(self.on_tab_changed)
         h.addWidget(self.tabs, 1)
 
@@ -5216,25 +6339,21 @@ class MainWindow(QMainWindow):
         controls.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         cv = QVBoxLayout(controls)
 
-        g_save = QGroupBox("Экспорт осей и начертания")
+        g_save = QGroupBox(tr("Экспорт осей и начертания"))
         gsv = QVBoxLayout(g_save)
-        b_axes = QPushButton("Оси в OTF…")
+        b_axes = QPushButton(tr("Оси в OTF…"))
         b_axes.clicked.connect(lambda _=False: self.export_dialog("axes"))
-        b_ufo = QPushButton("Открытые оси в UFO…")
+        b_ufo = QPushButton(tr("Открытые оси в UFO…"))
         b_ufo.clicked.connect(lambda _=False: self.export_vector_dialog("ufo"))
-        b_ds = QPushButton("Открытые оси: Designspace + UFO…")
+        b_ds = QPushButton(tr("Открытые оси: Designspace + UFO…"))
         b_ds.clicked.connect(lambda _=False: self.export_vector_dialog("designspace"))
-        b_glyphs = QPushButton("Открытые оси в Glyphs 3…")
+        b_glyphs = QPushButton(tr("Открытые оси в Glyphs 3…"))
         b_glyphs.clicked.connect(lambda _=False: self.export_vector_dialog("glyphs"))
-        b_svg = QPushButton("Оси в SVG…")
+        b_svg = QPushButton(tr("Оси в SVG…"))
         b_svg.clicked.connect(self.export_svg_dialog)
-        b_thin = QPushButton("Тонкое начертание в OTF…")
+        b_thin = QPushButton(tr("Тонкое начертание в OTF…"))
         b_thin.clicked.connect(lambda _=False: self.export_dialog("thin"))
-        note_save = QLabel(
-            "UFO, Designspace и Glyphs содержат настоящие открытые центральные линии "
-            "без заливки и дублирования. Designspace создаётся с одним мастером; "
-            "для интерполяции понадобятся дополнительные мастера."
-        )
+        note_save = QLabel(tr("UFO, Designspace и Glyphs содержат настоящие открытые центральные линии без заливки и дублирования. Designspace создаётся с одним мастером; для интерполяции понадобятся дополнительные мастера."))
         note_save.setWordWrap(True)
         export_buttons = (b_axes, b_ufo, b_ds, b_glyphs, b_svg, b_thin)
         for button in export_buttons:
@@ -5245,7 +6364,7 @@ class MainWindow(QMainWindow):
             gsv.addWidget(widget)
         cv.addWidget(g_save)
 
-        g_layers = QGroupBox("Слои")
+        g_layers = QGroupBox(tr("Слои"))
         gl = QVBoxLayout(g_layers)
         self.layer_boxes: Dict[str, QCheckBox] = {}
         for key, text in (
@@ -5263,16 +6382,16 @@ class MainWindow(QMainWindow):
             ("labels", "Номера рёбер и штрихов"),
             ("metrics", "Базовая линия, метрики"),
         ):
-            cb = QCheckBox(text)
+            cb = QCheckBox(tr(text))
             cb.setChecked(self.canvas.layers[key])
             cb.toggled.connect(self.sync_layers)
             gl.addWidget(cb)
             self.layer_boxes[key] = cb
         self.color_combo = QComboBox()
-        self.color_combo.addItems(["Раскраска рёбер: по типу", "Раскраска рёбер: по номеру"])
+        self.color_combo.addItems([tr("Раскраска рёбер: по типу"), tr("Раскраска рёбер: по номеру")])
         self.color_combo.currentIndexChanged.connect(self.sync_layers)
         gl.addWidget(self.color_combo)
-        fit_btn = QPushButton("Вписать глиф в окно")
+        fit_btn = QPushButton(tr("Вписать глиф в окно"))
         fit_btn.setMinimumWidth(0)
         fit_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         fit_btn.setStyleSheet("QPushButton { text-align: left; padding-left: 8px; }")
@@ -5280,7 +6399,7 @@ class MainWindow(QMainWindow):
         gl.addWidget(fit_btn)
         cv.addWidget(g_layers)
 
-        g_par = QGroupBox("Разбиение на рёбра (общие настройки)")
+        g_par = QGroupBox(tr("Разбиение на рёбра (общие настройки)"))
         gp = QVBoxLayout(g_par)
         self._add_rows(gp, [
             ("smooth_deg", "Узел гладкий, если излом не больше:", "", 0.5, 45.0, 0.5, " °", 1),
@@ -5294,29 +6413,28 @@ class MainWindow(QMainWindow):
         cb_ovl = self._check("remove_overlaps", "Удалять наложения контуров")
         if not HAVE_PATHOPS:
             cb_ovl.setEnabled(False)
-            cb_ovl.setToolTip("Нужен пакет skia-pathops:  pip install skia-pathops")
+            cb_ovl.setToolTip(tr("Нужен пакет skia-pathops:  pip install skia-pathops"))
         gp.addWidget(cb_ovl)
         cv.addWidget(g_par)
 
-        g_prof = QGroupBox("Набор настроек")
+        g_prof = QGroupBox(tr("Набор настроек"))
         gq = QVBoxLayout(g_prof)
         self.profile_combo = QComboBox()
-        self.profile_combo.addItems(["Редактирую: буквы с кривыми", "Редактирую: буквы только с прямыми"])
+        self.profile_combo.addItems([tr("Редактирую: буквы с кривыми"), tr("Редактирую: буквы только с прямыми")])
+        self.profile_combo.setCurrentIndex(1 if self.edit_key == "straight" else 0)
         self.profile_combo.currentIndexChanged.connect(self.on_profile_switch)
-        self.class_label = QLabel("Класс текущей буквы: нет")
+        self.class_label = QLabel(tr("Класс текущей буквы: нет"))
         self.class_label.setWordWrap(True)
         self.class_label.setMinimumWidth(0)
         self.class_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        note = QLabel("Для каждой буквы автоматически берётся набор по её классу: если все рёбра "
-                      "прямые, то набор «только с прямыми», иначе «с кривыми». "
-                      "Поля ниже относятся к тому набору, который выбран здесь.")
+        note = QLabel(tr("Для каждой буквы автоматически берётся набор по её классу: если все рёбра прямые, то набор «только с прямыми», иначе «с кривыми». Поля ниже относятся к тому набору, который выбран здесь."))
         note.setWordWrap(True)
         gq.addWidget(self.profile_combo)
         gq.addWidget(self.class_label)
         gq.addWidget(note)
         cv.addWidget(g_prof)
 
-        g_str = QGroupBox("Поиск штрихов (выбранный набор)")
+        g_str = QGroupBox(tr("Поиск штрихов (выбранный набор)"))
         gs = QVBoxLayout(g_str)
         self._add_rows(gs, [
             ("max_dev", "Макс. разворот нормалей двух сторон штриха:",
@@ -5360,9 +6478,22 @@ class MainWindow(QMainWindow):
              "Если касательная в стыке отличается от горизонтали или вертикали не больше\n"
              "чем на этот угол, она ставится точно по ним (узел в экстремуме).", 0.0, 45.0, 1.0, " °", 1),
         ])
+        gs.addWidget(self._check(
+            "fair_axes", "Выравнивать кривизну осей у стыков",
+            "Контур буквы гладкий, а ось у стыков штрихов может ходить волной: S-изгибы, зигзаги и тугие\n"
+            "завитки. Здесь угол наклона касательной вдоль оси выравнивается. Дуги окружностей и прямые не\n"
+            "меняются; концы осей, узлы стыков, касательные в них и настоящие углы остаются на месте."))
+        self._add_rows(gs, [
+            ("fair_tol", "Макс. сдвиг оси при выравнивании:",
+             "Насколько ось может отойти от измеренной, в долях местной толщины штриха. Больше ~0.12 предсказанный\n"
+             "контур начинает заметно отходить от исходного (падает «совпало»). 0: не двигать.", 0.0, 0.3, 0.01, " толщ.", 2),
+            ("fair_len", "Длина выравнивания кривизны:",
+             "На какой длине (в толщинах штриха) сглаживаются колебания кривизны. Меньше: убираются только мелкие\n"
+             "волны, ось ближе к измеренной. Больше: ровнее, но сдвиг чаще упирается в допуск.", 0.3, 3.0, 0.1, " толщ.", 1),
+        ])
         cv.addWidget(g_str)
 
-        g_join = QGroupBox("Соединение осей и предсказание")
+        g_join = QGroupBox(tr("Соединение осей и предсказание"))
         gj = QVBoxLayout(g_join)
         gj.addWidget(self._check(
             "join_axes", "Соединять оси в общую ось",
@@ -5383,6 +6514,27 @@ class MainWindow(QMainWindow):
             "Запасной способ для дуги, входящей в стойку, и мост между дугами одной чаши у узла контура:\n"
             "ось ведётся по линии, равноудалённой от контура с двух сторон (учитывая вырез между стойкой\n"
             "и чашей). Выключено: прежние шаблонные кривые (дуга по касательной, середина прохода)."))
+        gj.addWidget(self._check(
+            "merge_first", "Дуга входит в стойку по касательной раньше середины контура",
+            "Для дуги, садящейся на прямую стойку, первым пробуется плавный вход по касательной (r, a, g, y),\n"
+            "а не ось по середине контура у выреза (она даёт ступеньки). Выключено: порядок прежний."))
+        gj.addWidget(self._check(
+            "cap_terminal", "Ось прямого штриха доводится до торца",
+            "У прямых штрихов (i, j, v, w, x) ось идёт до самого торца, даже если контур ближе половины\n"
+            "толщины. Раньше такой конец оставался короче на 0.1-0.3 толщины. Торцы дуг (e, a, s) не затрагиваются."))
+        gj.addWidget(self._check(
+            "through_exact", "Сквозной штрих: учитывать естественный выступ угла",
+            "Штрих считается сквозным, только если за углом материала больше естественного выступа угла\n"
+            "(полтолщины другого штриха, у острого угла больше). Перекладина z кончается в углу, а не у торца."))
+        gj.addWidget(self._check(
+            "link_parts", "Соединять оторванные части буквы",
+            "Если буква распалась на части (у k ножки сходятся в узел, но не связаны со стойкой), меньшая часть\n"
+            "соединяется с ближайшей осью прямым отрезком в материале не длиннее 1.5 толщины."))
+        self._add_rows(gj, [
+            ("merge_max_deg", "Плавный вход по касательной: макс. поворот дуги:",
+             "Предельный угол, на который дуга поворачивает, входя в стойку по касательной.",
+             10.0, 85.0, 5.0, "°", 0),
+        ])
         self._add_rows(gj, [
             ("node_merge", "Слияние близких узлов: расстояние:",
              "Узлы и концы осей, оказавшиеся ближе этого расстояния (в толщинах штрихов), считаются одним узлом:\n"
@@ -5423,7 +6575,7 @@ class MainWindow(QMainWindow):
             group_box.setMinimumWidth(0)
             group_box.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
-        legend = QLabel(
+        legend_source = (
             "<b>Рёбра</b><br>"
             '<span style="color:#2878dc">■</span> прямое &nbsp; '
             '<span style="color:#eb7814">■</span> выпуклая дуга &nbsp; '
@@ -5432,12 +6584,10 @@ class MainWindow(QMainWindow):
             '<span style="color:#14141a">■</span> вогнутый угол &nbsp; '
             '<span style="color:#9640c8">◆</span> перегиб<br><br>'
             "<b>Штрихи</b><br>"
-            "Цветное полупрозрачное пятно: штрих между двумя сторонами. "
-            "Тёмная линия с точками: его ось. У одного штриха один цвет.<br>"
+            "Цветное полупрозрачное пятно: штрих между двумя сторонами. Тёмная линия с точками: его ось. У одного штриха один цвет.<br>"
             '<span style="color:#8c8c96">■</span> серое: пятно без оси (точка, засечка, стык)<br>'
             '<span style="color:#cd0078">┈┈</span> розовый пунктир: часть ребра, не вошедшая в штрих<br><br>'
-            "Штрих строится только между двумя прямыми или двумя дугами; пара «прямая + дуга» "
-            "считается ошибочной и осей не даёт.<br><br>"
+            "Штрих строится только между двумя прямыми или двумя дугами; пара «прямая + дуга» считается ошибочной и осей не даёт.<br><br>"
             "<b>Соединения осей</b><br>"
             "▽ T: конец штриха упирается в ось другого &nbsp; □ L: угол двух штрихов<br>"
             "△ Y: три конца в одном узле &nbsp; ⊗ X: оси пересекаются &nbsp; ○ G1: плавное продолжение<br>"
@@ -5445,10 +6595,29 @@ class MainWindow(QMainWindow):
             '<span style="color:#e08000">┈┈</span> оранжевый пунктир: продление оси, мост или достройка до торца<br>'
             '<span style="color:#eb7800">○</span> оранжевое кольцо: свободный конец (не торец и не соединён)<br><br>'
             "<b>Предсказание</b><br>"
-            "Синее: тонкое начертание (ленты штрихов по осям). Розовый пунктир: те же ленты при "
-            "исходной толщине; они должны ложиться на контур буквы, процент совпадения указан в сведениях.<br><br>"
+            "Синее: тонкое начертание (ленты штрихов по осям). Розовый пунктир: те же ленты при исходной толщине; они должны ложиться на контур буквы, процент совпадения указан в сведениях.<br><br>"
             "Клик по пятну или по ребру показывает подробности."
         )
+        legend_parts = (
+            "Рёбра", "прямое", "выпуклая дуга", "вогнутая дуга", "выпуклый угол", "вогнутый угол", "перегиб",
+            "Штрихи",
+            "Цветное полупрозрачное пятно: штрих между двумя сторонами. Тёмная линия с точками: его ось. У одного штриха один цвет.",
+            "серое: пятно без оси (точка, засечка, стык)",
+            "розовый пунктир: часть ребра, не вошедшая в штрих",
+            "Штрих строится только между двумя прямыми или двумя дугами; пара «прямая + дуга» считается ошибочной и осей не даёт.",
+            "Соединения осей",
+            "▽ T: конец штриха упирается в ось другого &nbsp; □ L: угол двух штрихов",
+            "△ Y: три конца в одном узле &nbsp; ⊗ X: оси пересекаются &nbsp; ○ G1: плавное продолжение",
+            "Цифра у узла (в подписях): сколько вогнутых углов контура рядом, то есть опора в контуре.",
+            "оранжевый пунктир: продление оси, мост или достройка до торца",
+            "оранжевое кольцо: свободный конец (не торец и не соединён)",
+            "Предсказание",
+            "Синее: тонкое начертание (ленты штрихов по осям). Розовый пунктир: те же ленты при исходной толщине; они должны ложиться на контур буквы, процент совпадения указан в сведениях.",
+            "Клик по пятну или по ребру показывает подробности.",
+        )
+        for part in legend_parts:
+            legend_source = legend_source.replace(part, tr(part))
+        legend = QLabel(legend_source)
         legend.setWordWrap(True)
         cv.addWidget(legend)
         cv.addStretch(1)
@@ -5470,9 +6639,54 @@ class MainWindow(QMainWindow):
         rv.addWidget(self.info, 2)
         h.addWidget(right)
 
+    def change_language(self, _index: int = -1):
+        """Меняет язык без потери загруженного шрифта и параметров анализа."""
+        if not hasattr(self, "language_combo"):
+            return
+        code = self.language_combo.currentData()
+        if not code or code == LOCALE.language:
+            return
+        self._widgets_to_profile()
+        old_filter = self.filter_edit.text()
+        old_by_name = self.cb_by_name.isChecked()
+        old_preview_chars = self.preview.edit.text()
+        old_layers = dict(self.canvas.layers)
+        old_color = self.color_combo.currentIndex()
+        old_tab = self.tabs.currentIndex()
+        old_current = self.current
+        LOCALE.set_language(code)
+        self._bound = []
+        self._build_ui()
+        self.setWindowTitle(tr("StrokeLab: {font}").format(font=self.store.title) if self.store
+                            else tr("StrokeLab: общая ось, предсказание и экспорт"))
+        self.preview.edit.setText(old_preview_chars)
+        self.filter_edit.setText(old_filter)
+        self.cb_by_name.setChecked(old_by_name)
+        for key, value in old_layers.items():
+            if key in self.layer_boxes:
+                self.layer_boxes[key].setChecked(value)
+        self.color_combo.setCurrentIndex(old_color)
+        self.sync_layers()
+        self.tabs.setCurrentIndex(old_tab)
+        if self.store:
+            self.font_label.setText(tr("{font}\nглифов: {glyphs}, UPM: {upm}").format(
+                font=self.store.title, glyphs=len(self.store.display_order), upm=self.store.upm))
+            self.model.set_store(self.store)
+            self.model.set_filter(old_filter, old_by_name)
+            if old_current in self.model.names:
+                self._select_row(self.model.names.index(old_current))
+            elif self.model.names:
+                self._select_row(0)
+            else:
+                self.current = None
+                self.canvas.set_analysis(None, self.store.ascent, self.store.descent, False)
+                self.info.clear()
+        self.preview_dirty = True
+        self.refresh_preview_if_visible()
+
     # --- шрифт и глифы ---------------------------------------------------------
     def open_dialog(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Открыть шрифт", "", "Шрифты (*.otf *.ttf);;Все файлы (*)")
+        path, _ = QFileDialog.getOpenFileName(self, tr("Открыть шрифт"), "", tr("Шрифты (*.otf *.ttf);;Все файлы (*)"))
         if path:
             self.load_font(path)
 
@@ -5480,15 +6694,15 @@ class MainWindow(QMainWindow):
         try:
             store = FontStore(path)
         except Exception as ex:
-            QMessageBox.critical(self, "Не удалось открыть шрифт", f"{path}\n\n{ex}")
+            QMessageBox.critical(self, tr("Не удалось открыть шрифт"), f"{path}\n\n{ex}")
             return
         self.store = store
         self.filter_edit.blockSignals(True)
         self.filter_edit.clear()
         self.filter_edit.blockSignals(False)
         self.model.set_store(store)
-        self.font_label.setText(f"{store.title}\nглифов: {len(store.display_order)}, UPM: {store.upm}")
-        self.setWindowTitle(f"StrokeLab: {store.title}")
+        self.font_label.setText(tr("{font}\nглифов: {glyphs}, UPM: {upm}").format(font=store.title, glyphs=len(store.display_order), upm=store.upm))
+        self.setWindowTitle(tr("StrokeLab: {font}").format(font=store.title))
         self.current = None
         self._select_row(self._preferred_row())
         self.preview_dirty = True
@@ -5505,7 +6719,7 @@ class MainWindow(QMainWindow):
         if self.model.rowCount() == 0:
             self.current = None
             self.canvas.set_analysis(None, 0, 0, False)
-            self.info.setPlainText("Нет глифов по такому фильтру.")
+            self.info.setPlainText(tr("Нет глифов по такому фильтру."))
             return
         idx = self.model.index(max(0, min(row, self.model.rowCount() - 1)), 0)
         self.view.setCurrentIndex(idx)
@@ -5571,7 +6785,7 @@ class MainWindow(QMainWindow):
 
     def export_dialog(self, mode: str):
         if self.store is None:
-            QMessageBox.information(self, "Сохранение", "Сначала откройте шрифт.")
+            QMessageBox.information(self, tr("Сохранение"), tr("Сначала откройте шрифт."))
             return
         dlg = ExportDialog(self, mode, self.profiles["curved"].thin_ratio)
         if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -5580,17 +6794,17 @@ class MainWindow(QMainWindow):
         base = os.path.splitext(os.path.basename(self.store.path))[0]
         default = os.path.join(os.path.dirname(self.store.path),
                                f"{base}-{'Axes' if opts.mode == 'axes' else 'Thin'}.otf")
-        path, _ = QFileDialog.getSaveFileName(self, "Сохранить OTF", default, "OpenType (*.otf)")
+        path, _ = QFileDialog.getSaveFileName(self, tr("Сохранить OTF"), default, tr("OpenType (*.otf)"))
         if not path:
             return
         n = len(self.store.display_order)
-        prog = QProgressDialog("Обработка глифов…", "Отмена", 0, n, self)
+        prog = QProgressDialog(tr("Обработка глифов…"), tr("Отмена"), 0, n, self)
         prog.setWindowModality(Qt.WindowModality.WindowModal)
         prog.setMinimumDuration(0)
 
         def cb(i: int, total: int, name: str) -> bool:
             prog.setValue(i)
-            prog.setLabelText(f"Глиф {i + 1} из {total}: {name}")
+            prog.setLabelText(tr("Глиф {index} из {total}: {name}").format(index=i + 1, total=total, name=name))
             QApplication.processEvents()
             return not prog.wasCanceled()
 
@@ -5598,29 +6812,29 @@ class MainWindow(QMainWindow):
             rep = export_font(self.store.path, path, self.profiles, opts, cb)
         except Exception as ex:
             prog.close()
-            QMessageBox.critical(self, "Не удалось сохранить", f"{type(ex).__name__}: {ex}")
+            QMessageBox.critical(self, tr("Не удалось сохранить"), f"{type(ex).__name__}: {ex}")
             return
         prog.setValue(n)
         if rep.cancelled:
-            QMessageBox.information(self, "Сохранение", "Отменено, файл не записан.")
+            QMessageBox.information(self, tr("Сохранение"), tr("Отменено, файл не записан."))
             return
-        lines = [f"Сохранено: {path}", f"Заменено глифов: {rep.done} из {rep.total}"]
+        lines = [tr("Сохранено: {path}").format(path=path), tr("Заменено глифов: {done} из {total}").format(done=rep.done, total=rep.total)]
         if rep.skipped:
-            lines.append(f"Без найденных штрихов: {len(rep.skipped)} ({', '.join(rep.skipped[:8])}"
+            lines.append(tr("Без найденных штрихов: {count} ({names}").format(count=len(rep.skipped), names=", ".join(rep.skipped[:8]))
                          + ("…)" if len(rep.skipped) > 8 else ")"))
         if rep.failed:
-            lines.append(f"Ошибок: {len(rep.failed)}; первые: " + "; ".join(rep.failed[:3]))
+            lines.append(tr("Ошибок: {count}; первые: {items}").format(count=len(rep.failed), items="; ".join(rep.failed[:3])))
         if rep.warnings:
-            lines.append("Предупреждения: " + "; ".join(rep.warnings[:3]))
+            lines.append(tr("Предупреждения: {items}").format(items="; ".join(rep.warnings[:3])))
         if opts.mode == "axes" and opts.axis_style == "centerline":
-            lines.append("Записаны центральные пути без расширения. Прямые оси остаются одиночными; криволинейные пути проходят назад по той же геометрии, потому что CFF/OTF автоматически замыкает под-контуры и иначе добавил бы хорду.")
+            lines.append(tr("Записаны центральные пути без расширения. Прямые оси остаются одиночными; криволинейные пути проходят назад по той же геометрии, потому что CFF/OTF автоматически замыкает под-контуры и иначе добавил бы хорду."))
         elif opts.use_pathops is False or not HAVE_PATHOPS:
-            lines.append("Наложения лент не объединены (нужен skia-pathops): уберите их в редакторе шрифтов.")
-        QMessageBox.information(self, "Сохранение", "\n".join(lines))
+            lines.append(tr("Наложения лент не объединены (нужен skia-pathops): уберите их в редакторе шрифтов."))
+        QMessageBox.information(self, tr("Сохранение"), "\n".join(lines))
 
     def export_vector_dialog(self, kind: str):
         if self.store is None:
-            QMessageBox.information(self, "Сохранение", "Сначала откройте шрифт.")
+            QMessageBox.information(self, tr("Сохранение"), tr("Сначала откройте шрифт."))
             return
         base = os.path.splitext(os.path.basename(self.store.path))[0]
         suffixes = {
@@ -5629,23 +6843,23 @@ class MainWindow(QMainWindow):
             "glyphs": ("Glyphs 3", "glyphs", "Glyphs 3 (*.glyphs);;Все файлы (*)", export_glyphs),
         }
         if kind not in suffixes:
-            QMessageBox.critical(self, "Экспорт", f"Неизвестный формат: {kind}")
+            QMessageBox.critical(self, tr("Экспорт"), tr("Неизвестный формат: {format}").format(format=kind))
             return
         title, ext, file_filter, exporter = suffixes[kind]
         default = os.path.join(os.path.dirname(self.store.path), f"{base}-Centerlines.{ext}")
-        path, _ = QFileDialog.getSaveFileName(self, f"Сохранить открытые оси в {title}", default, file_filter)
+        path, _ = QFileDialog.getSaveFileName(self, tr("Сохранить открытые оси в {format}").format(format=title), default, tr(file_filter))
         if not path:
             return
         if not path.lower().endswith("." + ext):
             path += "." + ext
         count = len(self.store.display_order)
-        prog = QProgressDialog(f"Экспорт осей в {title}…", "Отмена", 0, count, self)
+        prog = QProgressDialog(tr("Экспорт осей в {format}…").format(format=title), tr("Отмена"), 0, count, self)
         prog.setWindowModality(Qt.WindowModality.WindowModal)
         prog.setMinimumDuration(0)
 
         def cb(i: int, total: int, name: str) -> bool:
             prog.setValue(i)
-            prog.setLabelText(f"Глиф {i + 1} из {total}: {name}")
+            prog.setLabelText(tr("Глиф {index} из {total}: {name}").format(index=i + 1, total=total, name=name))
             QApplication.processEvents()
             return not prog.wasCanceled()
 
@@ -5653,49 +6867,49 @@ class MainWindow(QMainWindow):
             rep = exporter(self.store.path, path, self.profiles, progress=cb)
         except Exception as ex:
             prog.close()
-            QMessageBox.critical(self, f"Не удалось сохранить {title}", f"{type(ex).__name__}: {ex}")
+            QMessageBox.critical(self, tr("Не удалось сохранить {format}").format(format=title), f"{type(ex).__name__}: {ex}")
             return
         prog.setValue(count)
         if rep.cancelled:
-            QMessageBox.information(self, "Экспорт", "Операция отменена, итоговый файл не создан.")
+            QMessageBox.information(self, tr("Экспорт"), tr("Операция отменена, итоговый файл не создан."))
             return
-        lines = [f"Сохранено: {path}", f"Глифов с осями: {rep.done} из {rep.total}"]
+        lines = [tr("Сохранено: {path}").format(path=path), tr("Глифов с осями: {done} из {total}").format(done=rep.done, total=rep.total)]
         if kind == "ufo":
-            lines.append("Создан пакет UFO 3 с открытыми путями в GLIF.")
+            lines.append(tr("Создан пакет UFO 3 с открытыми путями в GLIF."))
         elif kind == "designspace":
             companion = os.path.splitext(path)[0] + ".ufo"
-            lines.append(f"UFO-мастер: {companion}")
-            lines.append("Это один источник без интерполяционных осей; дополнительные мастера можно добавить позднее.")
+            lines.append(tr("UFO-мастер: {path}").format(path=companion))
+            lines.append(tr("Это один источник без интерполяционных осей; дополнительные мастера можно добавить позднее."))
         elif kind == "glyphs":
-            lines.append("Создан текстовый файл Glyphs 3 с открытыми путями.")
+            lines.append(tr("Создан текстовый файл Glyphs 3 с открытыми путями."))
         if rep.skipped:
-            lines.append(f"Без найденных осей: {len(rep.skipped)}")
+            lines.append(tr("Без найденных осей: {count}").format(count=len(rep.skipped)))
         if rep.failed:
-            lines.append(f"Ошибок: {len(rep.failed)}; первые: " + "; ".join(rep.failed[:3]))
+            lines.append(tr("Ошибок: {count}; первые: {items}").format(count=len(rep.failed), items="; ".join(rep.failed[:3])))
         if rep.warnings:
-            lines.append("Примечания: " + "; ".join(rep.warnings[:3]))
-        QMessageBox.information(self, f"Экспорт {title}", "\n".join(lines))
+            lines.append(tr("Примечания: {items}").format(items="; ".join(rep.warnings[:3])))
+        QMessageBox.information(self, tr("Экспорт {format}").format(format=title), "\n".join(lines))
 
     def export_svg_dialog(self):
         if self.store is None:
-            QMessageBox.information(self, "Сохранение", "Сначала откройте шрифт.")
+            QMessageBox.information(self, tr("Сохранение"), tr("Сначала откройте шрифт."))
             return
         base = os.path.splitext(os.path.basename(self.store.path))[0]
         default = os.path.join(os.path.dirname(self.store.path), f"{base}-Centerlines.svg")
-        path, _ = QFileDialog.getSaveFileName(self, "Сохранить центральные линии в SVG", default,
-                                              "SVG (*.svg);;Все файлы (*)")
+        path, _ = QFileDialog.getSaveFileName(self, tr("Сохранить центральные линии в SVG"), default,
+                                              tr("SVG (*.svg);;Все файлы (*)"))
         if not path:
             return
         if not path.lower().endswith(".svg"):
             path += ".svg"
         n = len(self.store.display_order)
-        prog = QProgressDialog("Экспорт осей в SVG…", "Отмена", 0, n, self)
+        prog = QProgressDialog(tr("Экспорт осей в SVG…"), tr("Отмена"), 0, n, self)
         prog.setWindowModality(Qt.WindowModality.WindowModal)
         prog.setMinimumDuration(0)
 
         def cb(i: int, total: int, name: str) -> bool:
             prog.setValue(i)
-            prog.setLabelText(f"Глиф {i + 1} из {total}: {name}")
+            prog.setLabelText(tr("Глиф {index} из {total}: {name}").format(index=i + 1, total=total, name=name))
             QApplication.processEvents()
             return not prog.wasCanceled()
 
@@ -5704,18 +6918,18 @@ class MainWindow(QMainWindow):
                              axis_width=max(2.0, self.store.upm / 80.0), progress=cb)
         except Exception as ex:
             prog.close()
-            QMessageBox.critical(self, "Не удалось сохранить SVG", f"{type(ex).__name__}: {ex}")
+            QMessageBox.critical(self, tr("Не удалось сохранить SVG"), f"{type(ex).__name__}: {ex}")
             return
         prog.setValue(n)
         if rep.cancelled:
-            QMessageBox.information(self, "Сохранение", "Отменено, SVG не записан.")
+            QMessageBox.information(self, tr("Сохранение"), tr("Отменено, SVG не записан."))
             return
-        lines = [f"Сохранено: {path}", f"Глифов с осями: {rep.done} из {rep.total}"]
+        lines = [tr("Сохранено: {path}").format(path=path), tr("Глифов с осями: {done} из {total}").format(done=rep.done, total=rep.total)]
         if rep.skipped:
-            lines.append(f"Без найденных осей: {len(rep.skipped)}")
+            lines.append(tr("Без найденных осей: {count}").format(count=len(rep.skipped)))
         if rep.failed:
-            lines.append(f"Ошибок: {len(rep.failed)}; первые: " + "; ".join(rep.failed[:3]))
-        QMessageBox.information(self, "Экспорт SVG", "\n".join(lines))
+            lines.append(tr("Ошибок: {count}; первые: {items}").format(count=len(rep.failed), items="; ".join(rep.failed[:3])))
+        QMessageBox.information(self, tr("Экспорт SVG"), "\n".join(lines))
 
     def on_profile_switch(self, idx: int):
         self._widgets_to_profile()  # то, что правили в прежнем наборе, сохраняется
@@ -5731,34 +6945,36 @@ class MainWindow(QMainWindow):
             raw = self.store.raw(self.current, self.profiles["curved"].remove_overlaps)
             a = analyze(raw, self.store.upm, self.profiles)
         except Exception as ex:
-            self.info.setPlainText(f"Ошибка анализа глифа {self.current}:\n{ex}")
+            self.info.setPlainText(tr("Ошибка анализа глифа {glyph}:\n{error}").format(glyph=self.current, error=ex))
             self.canvas.set_analysis(None, 0, 0, False)
             return
         self.canvas.set_analysis(a, self.store.ascent, self.store.descent, refit)
         c = a.counts()
         left = sum(1 for e in a.edges if e.uncovered())
-        cls_name = "только прямые рёбра" if a.glyph_class == "straight" else "есть кривые"
-        self.class_label.setText(f"Класс текущей буквы: {cls_name}. Применён набор «"
-                                 f"{'только с прямыми' if a.glyph_class == 'straight' else 'с кривыми'}».")
-        self.summary = (
-            f"Глиф: {self.store.describe(self.current)}\n"
-            f"Класс: {cls_name}\n"
-            f"Ширина: {a.advance:g}\n"
-            f"Контуров: {c['contours']},  рёбер: {c['edges']} (прямых {c['lines']}, дуг {c['curves']})\n"
-            f"Углы: выпуклых {c['convex']}, вогнутых {c['concave']}, перегибов {c['inflection']}\n"
-            f"Штрихов: {c['s_line'] + c['s_arc']} (прямых {c['s_line']}, дуг {c['s_arc']}), "
-            f"точек: {c['s_dot']}, пятен: {c['s_blob']}\n"
-            f"Рёбер с участками вне штрихов: {left}\n"
-            f"Соединений: T {c['j_T']}, L {c['j_L']}, Y {c['j_Y']}, X {c['j_X']}, G1 {c['j_G1']};  "
-            f"свободных концов: {c['open_ends']}"
-        )
+        cls_name = tr("только прямые рёбра") if a.glyph_class == "straight" else tr("есть кривые")
+        profile_name = tr("только с прямыми") if a.glyph_class == "straight" else tr("с кривыми")
+        self.class_label.setText(tr("Класс текущей буквы: {class_name}. Применён набор «{profile}».").format(
+            class_name=cls_name, profile=profile_name))
+        self.summary = tr(
+            "Глиф: {glyph}\nКласс: {class_name}\nШирина: {advance:g}\n"
+            "Контуров: {contours}, рёбер: {edges} (прямых {lines}, дуг {curves})\n"
+            "Углы: выпуклых {convex}, вогнутых {concave}, перегибов {inflections}\n"
+            "Штрихов: {strokes} (прямых {straight_strokes}, дуг {arc_strokes}), точек: {dots}, пятен: {blobs}\n"
+            "Рёбер с участками вне штрихов: {leftover}\n"
+            "Соединений: T {jT}, L {jL}, Y {jY}, X {jX}, G1 {jG1}; свободных концов: {open_ends}"
+        ).format(glyph=self.store.describe(self.current), class_name=cls_name, advance=a.advance,
+                 contours=c['contours'], edges=c['edges'], lines=c['lines'], curves=c['curves'],
+                 convex=c['convex'], concave=c['concave'], inflections=c['inflection'],
+                 strokes=c['s_line'] + c['s_arc'], straight_strokes=c['s_line'], arc_strokes=c['s_arc'],
+                 dots=c['s_dot'], blobs=c['s_blob'], leftover=left, jT=c['j_T'], jL=c['j_L'],
+                 jY=c['j_Y'], jX=c['j_X'], jG1=c['j_G1'], open_ends=c['open_ends'])
         if a.scores:
-            self.summary += (f"\nПроверка предсказания по контуру: совпало {a.scores['cover'] * 100:.0f}% контура, "
-                             f"лишнего {a.scores['over'] * 100:.0f}%")
+            self.summary += tr("\nПроверка предсказания по контуру: совпало {cover:.0f}% контура, лишнего {over:.0f}%").format(
+                cover=a.scores['cover'] * 100, over=a.scores['over'] * 100)
         if a.stroke_error:
-            self.summary += f"\nОШИБКА поиска штрихов: {a.stroke_error}"
+            self.summary += tr("\nОШИБКА поиска штрихов: {error}").format(error=a.stroke_error)
         if a.skeleton_error:
-            self.summary += f"\nОШИБКА соединения осей: {a.skeleton_error}"
+            self.summary += tr("\nОШИБКА соединения осей: {error}").format(error=a.skeleton_error)
         self.on_picked(None, None)
 
     # --- слои и информация -------------------------------------------------------
@@ -5775,46 +6991,46 @@ class MainWindow(QMainWindow):
         text = self.summary
         if s is not None:
             a0, a1 = (s.axis[0][0], s.axis[-1][3]) if s.axis else (None, None)
-            lines = ["", f"Штрих S{s.sid}: {STROKE_NAMES[s.kind]}"]
+            lines = ["", tr("Штрих S{sid}: {kind}").format(sid=s.sid, kind=tr(STROKE_NAMES[s.kind]))]
             if s.kind == "blob":
-                lines.append(f"Толщина (по лучам): от {s.w_min:.1f} до {s.w_max:.1f}")
+                lines.append(tr("Толщина (по лучам): от {minimum:.1f} до {maximum:.1f}").format(minimum=s.w_min, maximum=s.w_max))
             else:
-                lines.append(f"Толщина: мин {s.w_min:.1f}, средняя {s.w_mean:.1f}, макс {s.w_max:.1f}")
-                lines.append(f"Длина оси: {s.length:.1f}" + ("  (замкнутая)" if s.closed else ""))
+                lines.append(tr("Толщина: мин {minimum:.1f}, средняя {mean:.1f}, макс {maximum:.1f}").format(minimum=s.w_min, mean=s.w_mean, maximum=s.w_max))
+                lines.append(tr("Длина оси: {length:.1f}{closed}").format(length=s.length, closed=(tr("  (замкнутая)") if s.closed else "")))
                 if a0 and a1:
-                    lines.append(f"Ось: ({a0[0]:.1f}, {a0[1]:.1f}) → ({a1[0]:.1f}, {a1[1]:.1f})")
-            lines.append(f"Кусков: {len(s.pieces)};  рёбра: {', '.join(str(i) for i in s.edge_ids())}")
+                    lines.append(tr("Ось: ({x0:.1f}, {y0:.1f}) → ({x1:.1f}, {y1:.1f})").format(x0=a0[0], y0=a0[1], x1=a1[0], y1=a1[1]))
+            lines.append(tr("Кусков: {pieces}; рёбра: {edges}").format(pieces=len(s.pieces), edges=", ".join(str(i) for i in s.edge_ids())))
             text += "\n" + "\n".join(lines)
         if e is not None:
             if e.kind == "line":
-                kind = "прямая"
+                kind = tr("прямая")
             elif e.bulge == "convex":
-                kind = "выпуклая дуга (центр кривизны в материале)"
+                kind = tr("выпуклая дуга (центр кривизны в материале)")
             else:
-                kind = "вогнутая дуга (центр кривизны снаружи)"
+                kind = tr("вогнутая дуга (центр кривизны снаружи)")
             a0 = math.degrees(math.atan2(e.t_in[1], e.t_in[0]))
             a1 = math.degrees(math.atan2(e.t_out[1], e.t_out[0]))
             n = e.normal(0.5)
             unc = e.uncovered()
             lines = [
                 "",
-                f"Ребро №{e.gid}  (контур {e.contour}, ребро {e.index})",
-                f"Тип: {kind}",
-                f"Длина: {e.length:.1f}",
-                f"Направление касательной: {a0:.1f}° → {a1:.1f}°",
-                f"Поворот: {e.turn:+.1f}°",
-                f"Нормаль внутрь (в середине): ({n[0]:+.3f}, {n[1]:+.3f})",
-                f"Начало: ({e.pts[0][0]:.1f}, {e.pts[0][1]:.1f})",
-                f"Конец:  ({e.pts[3][0]:.1f}, {e.pts[3][1]:.1f})",
-                "Вне штрихов: " + (", ".join(f"{t0:.2f}–{t1:.2f}" for t0, t1 in unc) if unc else "нет"),
+                tr("Ребро №{gid} (контур {contour}, ребро {index})").format(gid=e.gid, contour=e.contour, index=e.index),
+                tr("Тип: {kind}").format(kind=tr(kind)),
+                tr("Длина: {length:.1f}").format(length=e.length),
+                tr("Направление касательной: {start:.1f}° → {end:.1f}°").format(start=a0, end=a1),
+                tr("Поворот: {angle:+.1f}°").format(angle=e.turn),
+                tr("Нормаль внутрь (в середине): ({x:+.3f}, {y:+.3f})").format(x=n[0], y=n[1]),
+                tr("Начало: ({x:.1f}, {y:.1f})").format(x=e.pts[0][0], y=e.pts[0][1]),
+                tr("Конец: ({x:.1f}, {y:.1f})").format(x=e.pts[3][0], y=e.pts[3][1]),
+                tr("Вне штрихов: {ranges}").format(ranges=(", ".join(f"{t0:.2f}–{t1:.2f}" for t0, t1 in unc) if unc else tr("нет"))),
             ]
             if e.v_start:
-                lines.append(f"Узел в начале: {VERTEX_NAMES[e.v_start.kind]}, излом {e.v_start.angle:+.1f}°")
+                lines.append(tr("Узел в начале: {kind}, излом {angle:+.1f}°").format(kind=tr(VERTEX_NAMES[e.v_start.kind]), angle=e.v_start.angle))
             if e.v_end:
-                lines.append(f"Узел в конце: {VERTEX_NAMES[e.v_end.kind]}, излом {e.v_end.angle:+.1f}°")
+                lines.append(tr("Узел в конце: {kind}, излом {angle:+.1f}°").format(kind=tr(VERTEX_NAMES[e.v_end.kind]), angle=e.v_end.angle))
             text += "\n" + "\n".join(lines)
         if e is None and s is None and self.summary:
-            text += "\n\nКликните по пятну штриха или по ребру, чтобы увидеть подробности."
+            text += tr("\n\nКликните по пятну штриха или по ребру, чтобы увидеть подробности.")
         self.info.setPlainText(text)
 
     # --- перетаскивание файла в окно ---------------------------------------------
