@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.31"
+BUILD_ID = "2026-12-22.32"
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
 _DIAG_LOG_PATH = os.path.join(
@@ -118,50 +118,52 @@ def _duplicate_fonts_ui_control():
             except Exception:
                 continue
             for obj in objects:
-                marker = id(obj)
-                if marker in seen:
-                    continue
-                seen.add(marker)
-                values = []
-                for attr in (
-                    "text", "toolTip", "statusTip", "accessibleName",
-                    "objectName", "whatsThis"
-                ):
-                    value = _member_value(obj, attr, "")
-                    if value:
-                        values.append(str(value))
-                description = " | ".join(values)
-                low = description.lower()
-                is_duplicate_fonts = (
-                    ("duplicate" in low and "font" in low) or
-                    ("дублир" in low and "шрифт" in low)
-                )
-                if not is_duplicate_fonts:
-                    continue
+                expanded = [(obj, qt_class.__name__)]
                 try:
-                    if not bool(_member_value(obj, "isEnabled", True)):
-                        continue
+                    default_action = _member_value(obj, "defaultAction", None)
+                    if default_action is not None:
+                        expanded.insert(0, (default_action, "QAction"))
                 except Exception:
                     pass
-                matches.append((obj, description, qt_class.__name__))
+
+                for candidate, kind in expanded:
+                    values = []
+                    for attr in (
+                        "text", "toolTip", "statusTip", "accessibleName",
+                        "objectName", "whatsThis"
+                    ):
+                        value = _member_value(candidate, attr, "")
+                        if value:
+                            values.append(str(value))
+                    description = " | ".join(values)
+                    low = description.lower()
+                    is_duplicate_fonts = (
+                        ("duplicate" in low and "font" in low) or
+                        ("дублир" in low and "шрифт" in low)
+                    )
+                    if not is_duplicate_fonts:
+                        continue
+
+                    try:
+                        if not bool(_member_value(candidate, "isEnabled", True)):
+                            continue
+                    except Exception:
+                        pass
+
+                    # PythonQt may wrap the same native QAction more than once
+                    # when the main window and its dock widgets are both roots.
+                    unique_key = (kind, description)
+                    if unique_key in seen:
+                        continue
+                    seen.add(unique_key)
+                    matches.append((candidate, description, kind))
 
     # Prefer the native QAction if the same command is exposed through both
     # an action and its toolbar button.
     action_matches = [item for item in matches if item[2] == "QAction"]
     button_matches = [item for item in matches if item[2] != "QAction"]
     chosen_pool = action_matches if action_matches else button_matches
-
-    # A single matching QAction is unambiguous even when its toolbar button
-    # exposes the same command separately.
-    unique = []
-    unique_markers = set()
-    for item in chosen_pool:
-        marker = id(item[0])
-        if marker not in unique_markers:
-            unique_markers.add(marker)
-            unique.append(item)
-
-    if len(unique) != 1:
+    if len(chosen_pool) != 1:
         diagnostic = [
             "%s: %s" % (kind, description)
             for _obj, description, kind in matches[:20]
@@ -171,10 +173,10 @@ def _duplicate_fonts_ui_control():
         raise RuntimeError(
             "Cannot identify exactly one native Duplicate Fonts command. "
             "Found %d candidates. UI matches: %s" %
-            (len(unique), "; ".join(diagnostic) if diagnostic else "none")
+            (len(chosen_pool), "; ".join(diagnostic) if diagnostic else "none")
         )
 
-    control, description, kind = unique[0]
+    control, description, kind = chosen_pool[0]
     return control, kind, description
 
 
