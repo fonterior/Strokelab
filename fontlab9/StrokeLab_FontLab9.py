@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.34"
+BUILD_ID = "2026-12-22.35"
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
 _DIAG_LOG_PATH = os.path.join(
@@ -191,6 +191,40 @@ def _package_id(package):
         return int(value)
     except Exception:
         return None
+
+
+def _workspace_signed_object_ids(workspace):
+    """Snapshot object IDs from flWorkspace.signedObjects without wrapping values."""
+    signed_objects = _member_value(workspace, "signedObjects", None)
+    if signed_objects is None:
+        raise RuntimeError("FontLab workspace has no signedObjects registry.")
+
+    keys_method = getattr(signed_objects, "keys", None)
+    if not callable(keys_method):
+        raise RuntimeError("FontLab signedObjects registry has no keys() method.")
+
+    raw_keys = keys_method()
+    result = set()
+    for key in raw_keys:
+        try:
+            result.add(int(key))
+        except Exception:
+            continue
+    return result
+
+
+def _resolve_workspace_package(workspace, object_id):
+    """Resolve one object ID as a flPackage using FontLab's native lookup API."""
+    finder = getattr(workspace, "findPackageId", None)
+    if not callable(finder):
+        raise RuntimeError("FontLab workspace.findPackageId() is unavailable.")
+    package = finder(int(object_id))
+    if package is None:
+        return None
+    resolved_id = _package_id(package)
+    if resolved_id is None or resolved_id != int(object_id):
+        return None
+    return package
 
 
 def _clone_font_package(source_package, purpose, return_font_owner=False):
@@ -2040,9 +2074,11 @@ class StrokeLabDialog(QtGui.QDialog):
 
         source_id = _package_id(source_package)
         source_name = str(_member_value(source_package, "name", "") or "")
+        existing_object_ids = _workspace_signed_object_ids(workspace)
         _diag_log(
             "duplicate fonts: source package captured",
-            "id=%s; name=%s" % (source_id, source_name)
+            "id=%s; name=%s; signed_objects=%d" %
+            (source_id, source_name, len(existing_object_ids))
         )
 
         try:
@@ -2103,50 +2139,109 @@ class StrokeLabDialog(QtGui.QDialog):
                     "Duplicate Fonts UI control has neither trigger() nor click()."
                 )
 
-            # The Duplicate Fonts command normally activates the freshly
-            # created document. Read only currentPackage: enumerating
-            # workspace.packages (QList<flObject>) forces PythonQt to construct
-            # flPackage wrappers and can raise "Error creating object of type
-            # flPackage" on some FontLab 9 builds.
+            # Duplicate Fonts may leave the source active. Identify the newly
+            # registered package through signedObjects IDs, then resolve only
+            # candidate IDs with flWorkspace.findPackageId(). This avoids
+            # enumerating QList<flObject> workspace.packages and its PythonQt
+            # "Error creating object of type flPackage" conversion failure.
             target_package = None
-            current_package = None
+            target_id = None
+            candidate_report = []
             for event_pass in range(4):
                 self._process_events()
+                all_object_ids = _workspace_signed_object_ids(workspace)
+                new_object_ids = sorted(all_object_ids - existing_object_ids)
                 _diag_log(
-                    "duplicate fonts: reading workspace.currentPackage",
-                    "pass=%d" % (event_pass + 1)
+                    "duplicate fonts: new signed object IDs",
+                    "pass=%d; count=%d; ids=%s" %
+                    (event_pass + 1, len(new_object_ids), new_object_ids[:30])
                 )
-                current_package = _member_value(workspace, "currentPackage", None)
-                if current_package is not None:
-                    current_id = _package_id(current_package)
-                    _diag_log(
-                        "duplicate fonts: active package snapshot",
-                        "id=%s; name=%s" %
-                        (current_id, _member_value(current_package, "name", ""))
+
+                package_candidates = []
+                for object_id in new_object_ids:
+                    try:
+                        candidate = _resolve_workspace_package(workspace, object_id)
+                        if candidate is None:
+                            continue
+                        candidate_id = _package_id(candidate)
+                        candidate_name = str(
+                            _member_value(candidate, "name", "") or ""
+                        )
+                        candidate_glyph_count = int(
+                            _member_value(candidate, "glyphsCount", 0) or 0
+                        )
+                        candidate_report.append(
+                            "%s:%s:glyphs=%s" %
+                            (candidate_id, candidate_name, candidate_glyph_count)
+                        )
+                        if candidate_id != source_id:
+                            package_candidates.append(candidate)
+                    except Exception as resolve_error:
+                        _diag_log(
+                            "duplicate fonts: package candidate resolution failed",
+                            "%s | %s" % (object_id, resolve_error)
+                        )
+
+                if len(package_candidates) == 1:
+                    target_package = package_candidates[0]
+                    target_id = _package_id(target_package)
+                    break
+                if len(package_candidates) > 1:
+                    source_glyph_count = int(
+                        _member_value(source_package, "glyphsCount", 0) or 0
                     )
-                    if current_id is not None and current_id != source_id:
-                        target_package = current_package
+                    matching = [
+                        candidate for candidate in package_candidates
+                        if int(_member_value(candidate, "glyphsCount", 0) or 0)
+                        == source_glyph_count
+                    ]
+                    if len(matching) == 1:
+                        target_package = matching[0]
+                        target_id = _package_id(target_package)
                         break
+                    _diag_log(
+                        "duplicate fonts: ambiguous package candidates",
+                        candidate_report[-30:]
+                    )
+                    raise RuntimeError(
+                        "Duplicate Fonts registered multiple new font packages; "
+                        "cannot safely choose one. No layer was removed."
+                    )
 
             if target_package is None:
+                _diag_log(
+                    "duplicate fonts: package lookup report",
+                    candidate_report[-30:] if candidate_report else "no package candidate"
+                )
                 raise RuntimeError(
-                    "Duplicate Fonts was triggered, but FontLab did not activate "
-                    "a distinct duplicate document. The source remains untouched; "
-                    "the new copy, if created, is left open."
+                    "Duplicate Fonts created a copy, but its package ID could not be "
+                    "resolved through FontLab's workspace registry. No layer was removed."
                 )
 
-            target_id = _package_id(target_package)
             if source_id is not None and target_id == source_id:
                 raise RuntimeError(
-                    "FontLab still reports the source document as active; "
+                    "FontLab resolved the source document, not the duplicate; "
                     "refusing to remove anything."
                 )
 
             _diag_log(
-                "duplicate fonts: new package identified from currentPackage",
+                "duplicate fonts: new package identified through findPackageId",
                 "id=%s; name=%s" %
                 (target_id, _member_value(target_package, "name", ""))
             )
+
+            # Activate the resolved copy before touching any glyphs.
+            current_package = _member_value(workspace, "currentPackage", None)
+            current_id = _package_id(current_package)
+            if current_id != target_id:
+                workspace.currentPackage = target_package
+                self._process_events()
+                _diag_log(
+                    "duplicate fonts: copy activated",
+                    "active=%s; target=%s" %
+                    (_package_id(_member_value(workspace, "currentPackage", None)),
+                     target_id)
+                )
 
             # Locate the exact source-master layer in the duplicate. First scan
             # all glyphs and collect handles; then perform one native batch edit.
