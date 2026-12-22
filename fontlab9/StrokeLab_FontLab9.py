@@ -1377,7 +1377,7 @@ class StrokeLabDialog(QtGui.QDialog):
                 continue
         if prepared <= 0:
             self.info.setPlainText(
-                "Не найден подготовленный слой «%s».\\n"
+                "Не найден подготовленный слой «%s».\n"
                 "Сначала выполни пакетную генерацию «%s — весь шрифт», "
                 "затем создай из него новый шрифт." %
                 (source_layer_name, "Thin" if mode == "thin" else "Axes")
@@ -1387,10 +1387,10 @@ class StrokeLabDialog(QtGui.QDialog):
         try:
             answer = QtGui.QMessageBox.question(
                 self, "Создать новый шрифт?",
-                "Будет создана независимая копия всего документа FontLab.\\n"
-                "В мастер-слое «%s» контуры будут заменены геометрией из «%s».\\n"
-                "Временный слой «%s» будет удалён из копии.\\n"
-                "Исходный шрифт и его слои останутся без изменений.\\n\\n"
+                "Будет создана независимая копия всего документа FontLab.\n"
+                "В мастер-слое «%s» контуры будут заменены геометрией из «%s».\n"
+                "Временный слой «%s» будет удалён из копии.\n"
+                "Исходный шрифт и его слои останутся без изменений.\n\n"
                 "Глифы без подготовленной геометрии останутся исходными." %
                 (self.store.layer_name, source_layer_name, source_layer_name),
                 QtGui.QMessageBox.Yes | QtGui.QMessageBox.No,
@@ -1575,13 +1575,13 @@ class StrokeLabDialog(QtGui.QDialog):
                 total, total,
                 "ГОТОВО — новый шрифт создан. Сохраните его через Ctrl+Shift+S."
             )
-        self.info.setPlainText("\\n".join(summary))
+        self.info.setPlainText("\n".join(summary))
 
         try:
             message = (
-                ("Обработка остановлена.\\n" if cancelled else "Новый шрифт создан.\\n") +
-                "Контуры перенесены у %d из %d глифов.\\n" % (changed, total) +
-                "Ошибок/пропусков: %d.\\n\\n" % skipped +
+                ("Обработка остановлена.\n" if cancelled else "Новый шрифт создан.\n") +
+                "Контуры перенесены у %d из %d глифов.\n" % (changed, total) +
+                "Ошибок/пропусков: %d.\n\n" % skipped +
                 ("Новый документ открыт частично; сохраните только если нужен частичный результат."
                  if cancelled else
                  "Новый документ активен. Сохраните его через Save Font As (Ctrl+Shift+S) "
