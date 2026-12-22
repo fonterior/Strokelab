@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.32"
+BUILD_ID = "2026-12-22.33"
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
 _DIAG_LOG_PATH = os.path.join(
@@ -104,7 +104,10 @@ def _duplicate_fonts_ui_control():
         pass
 
     classes = []
-    for class_name in ("QAction", "QToolButton", "QPushButton", "QAbstractButton"):
+    # QAbstractButton is a base class of QToolButton/QPushButton. Searching
+    # it separately reports the same native widget a second time (PythonQt
+    # can create distinct wrappers for that same C++ QObject).
+    for class_name in ("QAction", "QToolButton", "QPushButton"):
         candidate_class = getattr(QtGui, class_name, None)
         if candidate_class is not None and candidate_class not in classes:
             classes.append(candidate_class)
@@ -150,9 +153,11 @@ def _duplicate_fonts_ui_control():
                     except Exception:
                         pass
 
-                    # PythonQt may wrap the same native QAction more than once
-                    # when the main window and its dock widgets are both roots.
-                    unique_key = (kind, description)
+                    # Deduplicate the same command when it is exposed from
+                    # more than one widget tree. Prefer the QAction when present;
+                    # otherwise keep the most specific button class.
+                    object_name = str(_member_value(candidate, "objectName", "") or "")
+                    unique_key = (description, object_name)
                     if unique_key in seen:
                         continue
                     seen.add(unique_key)
