@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.15"
+BUILD_ID = "2026-12-22.16"
 
 # The native script intentionally has no boolean-path dependency.
 HAVE_PATHOPS = False
@@ -990,9 +990,9 @@ class StrokeLabDialog(QtGui.QDialog):
                 pass
             if report:
                 self.info.setPlainText(
-                    "%s\\nГлиф: %s\\nСлой: %s (активирован)\\nПутей на входе: %d\\n"
-                    "Сегментов: %d; узлов: %d\\nЭлементов: %d; контуров: %d; узлов после чтения: %d\\n"
-                    "Пропущено путей: %d\\nИсходный слой «%s» не изменялся.\\n"
+                    "%s\nГлиф: %s\nСлой: %s (активирован)\nПутей на входе: %d\n"
+                    "Сегментов: %d; узлов: %d\nЭлементов: %d; контуров: %d; узлов после чтения: %d\n"
+                    "Пропущено путей: %d\nИсходный слой «%s» не изменялся.\n"
                     "Проверьте результат и Undo/Redo в FontLab." %
                     (title, self.current_name, layer_name, len(segment_paths), input_segments,
                      input_nodes, created_shapes, readback_contours, readback_nodes,
@@ -1128,7 +1128,7 @@ class StrokeLabDialog(QtGui.QDialog):
             0, total, "Подготовка: 0 / %d глифов" % total
         )
         self.info.setPlainText(
-            "%s\\nИсходный мастер: %s\\nОбработка запущена." %
+            "%s\nИсходный мастер: %s\nОбработка запущена." %
             (title, self.store.layer_name)
         )
 
@@ -1259,16 +1259,16 @@ class StrokeLabDialog(QtGui.QDialog):
                 total, total,
                 "ГОТОВО — %d / %d глифов. Можно закрыть окно." % (processed, total)
             )
-        self.info.setPlainText("\\n".join(summary))
+        self.info.setPlainText("\n".join(summary))
 
         try:
             QtGui.QMessageBox.information(
                 self,
                 "StrokeLab — пакетная обработка",
-                ("Обработка остановлена.\\n" if cancelled else "Обработка завершена.\\n") +
-                "Глифов обработано: %d из %d.\\n"
-                "Создано/обновлено слоёв: %d.\\n"
-                "Ошибок: %d.\\n\\n"
+                ("Обработка остановлена.\n" if cancelled else "Обработка завершена.\n") +
+                "Глифов обработано: %d из %d.\n"
+                "Создано/обновлено слоёв: %d.\n"
+                "Ошибок: %d.\n\n"
                 "Окно StrokeLab можно закрыть." % (processed, total, done, len(failed))
             )
         except Exception:
