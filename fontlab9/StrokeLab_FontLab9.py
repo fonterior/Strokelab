@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.23"
+BUILD_ID = "2026-12-22.24"
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
 _DIAG_LOG_PATH = os.path.join(
@@ -1847,41 +1847,69 @@ class StrokeLabDialog(QtGui.QDialog):
             if target_font is None:
                 raise RuntimeError("Validated cloned package has no FontGate font.")
 
+            # _clone_font_package() has already compared the complete glyph-name
+            # set (all 876 names in this font), master order and a sample glyph's
+            # layer list. Do not enumerate the native FontGate glyph table again:
+            # in some FontLab builds repeated keys() calls can destabilize it.
             source_names = set(self.store.display_order)
-            clone_names = set(str(n) for n in target_font.keys())
-            if source_names != clone_names:
-                raise RuntimeError(
-                    "The cloned font glyph set differs from the source. "
-                    "The copy was not modified."
-                )
+            _diag_log("new font: glyph set validation reused", len(source_names))
 
             # Register and activate the cloned document through the workspace API.
             _diag_log("new font: before flWorkspace.instance()")
             workspace = fl.flWorkspace.instance()
             _diag_log("new font: workspace instance obtained")
-            if not workspace.hasPackage(target_package):
+
+            _diag_log("new font: before workspace.hasPackage()")
+            package_already_registered = workspace.hasPackage(target_package)
+            _diag_log("new font: workspace.hasPackage() returned", package_already_registered)
+
+            if not package_already_registered:
                 _diag_log("new font: before workspace.addPackage()")
                 workspace.addPackage(target_package)
                 _diag_log("new font: workspace.addPackage() returned")
+
             _diag_log("new font: before setting workspace.currentPackage")
             workspace.currentPackage = target_package
             _diag_log("new font: workspace.currentPackage set")
+
+            _diag_log("new font: before processing Qt events")
             self._process_events()
             _diag_log("new font: process events completed")
 
+            _diag_log("new font: before reading workspace.currentPackage")
             active_package = _member_value(workspace, "currentPackage", None)
+            _diag_log("new font: workspace.currentPackage read",
+                      type(active_package).__name__ if active_package is not None else "None")
+
+            _diag_log("new font: before fl.CurrentFont()")
             active_font = fl.CurrentFont()
+            _diag_log("new font: fl.CurrentFont() returned",
+                      type(active_font).__name__ if active_font is not None else "None")
+
             if active_package is None or active_font is None:
                 raise RuntimeError("FontLab did not activate the cloned font.")
+
             active_id = _member_value(active_package, "id", None)
+            target_id = _member_value(target_package, "id", None)
+            _diag_log("new font: active and target package IDs",
+                      "active=%s; target=%s; source=%s" % (active_id, target_id, source_id))
+
+            if target_id not in (None, 0, "") and active_id not in (None, 0, ""):
+                if int(target_id) != int(active_id):
+                    raise RuntimeError(
+                        "FontLab activated a different package than the cloned document."
+                    )
             if source_id not in (None, 0, "") and active_id not in (None, 0, ""):
                 if int(source_id) == int(active_id):
                     raise RuntimeError(
                         "FontLab still reports the source package as active; "
                         "the copy was not modified."
                     )
-            if set(str(n) for n in active_font.keys()) != source_names:
-                raise RuntimeError("The active document is not the complete cloned font.")
+
+            # Glyph completeness was verified on the independent package before
+            # registration. Confirming package identity avoids a second native
+            # traversal of the 876-glyph FontGate table.
+            _diag_log("new font: active package identity verified")
             target_package = active_package
 
             self._set_batch_progress(
