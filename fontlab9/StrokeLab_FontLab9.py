@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.33"
+BUILD_ID = "2026-12-22.34"
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
 _DIAG_LOG_PATH = os.path.join(
@@ -183,14 +183,6 @@ def _duplicate_fonts_ui_control():
 
     control, description, kind = chosen_pool[0]
     return control, kind, description
-
-
-def _workspace_packages(workspace):
-    """Return a stable Python snapshot of packages registered in the workspace."""
-    try:
-        return list(_member_value(workspace, "packages", []) or [])
-    except Exception:
-        return []
 
 
 def _package_id(package):
@@ -2047,11 +2039,10 @@ class StrokeLabDialog(QtGui.QDialog):
             raise RuntimeError("FontLab workspace is unavailable.")
 
         source_id = _package_id(source_package)
-        existing_packages = _workspace_packages(workspace)
-        existing_ids = set(
-            package_id for package_id in
-            (_package_id(package) for package in existing_packages)
-            if package_id is not None
+        source_name = str(_member_value(source_package, "name", "") or "")
+        _diag_log(
+            "duplicate fonts: source package captured",
+            "id=%s; name=%s" % (source_id, source_name)
         )
 
         try:
@@ -2112,43 +2103,36 @@ class StrokeLabDialog(QtGui.QDialog):
                     "Duplicate Fonts UI control has neither trigger() nor click()."
                 )
 
-            # The native command normally creates the copy immediately. Process
-            # pending Qt events and identify the new workspace package by ID.
+            # The Duplicate Fonts command normally activates the freshly
+            # created document. Read only currentPackage: enumerating
+            # workspace.packages (QList<flObject>) forces PythonQt to construct
+            # flPackage wrappers and can raise "Error creating object of type
+            # flPackage" on some FontLab 9 builds.
+            target_package = None
+            current_package = None
             for event_pass in range(4):
                 self._process_events()
-                current_packages = _workspace_packages(workspace)
-                new_packages = [
-                    package for package in current_packages
-                    if _package_id(package) is not None and
-                    _package_id(package) not in existing_ids
-                ]
-                if new_packages:
-                    break
-
-            current_package = _member_value(workspace, "currentPackage", None)
-            current_id = _package_id(current_package)
-            if current_package is not None and current_id not in (None, source_id):
-                target_package = current_package
-            elif len(new_packages) == 1:
-                target_package = new_packages[0]
-            elif len(new_packages) > 1:
-                raise RuntimeError(
-                    "Duplicate Fonts created %d new packages; cannot safely select one." %
-                    len(new_packages)
+                _diag_log(
+                    "duplicate fonts: reading workspace.currentPackage",
+                    "pass=%d" % (event_pass + 1)
                 )
+                current_package = _member_value(workspace, "currentPackage", None)
+                if current_package is not None:
+                    current_id = _package_id(current_package)
+                    _diag_log(
+                        "duplicate fonts: active package snapshot",
+                        "id=%s; name=%s" %
+                        (current_id, _member_value(current_package, "name", ""))
+                    )
+                    if current_id is not None and current_id != source_id:
+                        target_package = current_package
+                        break
 
             if target_package is None:
-                package_report = [
-                    "%s:%s" % (
-                        _package_id(package),
-                        _member_value(package, "name", "")
-                    )
-                    for package in current_packages
-                ]
-                _diag_log("duplicate fonts: no new package detected", package_report)
                 raise RuntimeError(
-                    "Duplicate Fonts was triggered, but FontLab did not expose a new "
-                    "font document in the workspace. No layer was removed."
+                    "Duplicate Fonts was triggered, but FontLab did not activate "
+                    "a distinct duplicate document. The source remains untouched; "
+                    "the new copy, if created, is left open."
                 )
 
             target_id = _package_id(target_package)
@@ -2159,14 +2143,10 @@ class StrokeLabDialog(QtGui.QDialog):
                 )
 
             _diag_log(
-                "duplicate fonts: new package identified",
+                "duplicate fonts: new package identified from currentPackage",
                 "id=%s; name=%s" %
                 (target_id, _member_value(target_package, "name", ""))
             )
-
-            if current_id != target_id:
-                workspace.currentPackage = target_package
-                self._process_events()
 
             # Locate the exact source-master layer in the duplicate. First scan
             # all glyphs and collect handles; then perform one native batch edit.
