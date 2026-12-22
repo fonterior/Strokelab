@@ -1340,8 +1340,8 @@ class StrokeLabDialog(QtGui.QDialog):
                 "Класс геометрии: %s; применён общий набор настроек" %
                 ("только прямые" if result.glyph_class == "straight" else "есть кривые"),
                 "Измеренная средняя толщина штриха: %.1f ед.; тонкое начертание: %.1f%% (≈ %.1f ед.)" %
-                (result.mean_w, active_profile.thin_ratio * 100.0,
-                 result.mean_w * active_profile.thin_ratio),
+                (result.mean_w, prm.thin_ratio * 100.0,
+                 result.mean_w * prm.thin_ratio),
                 "Контуров: %d; рёбер: %d (прямых %d, кривых %d)" %
                 (counts["contours"], counts["edges"], counts["lines"], counts["curves"]),
                 "Выпуклых углов: %d; вогнутых: %d; перегибов: %d" %
