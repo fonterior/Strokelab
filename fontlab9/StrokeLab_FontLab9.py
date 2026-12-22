@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.40"
+BUILD_ID = "2026-12-22.41"
 STROKELAB_PANEL_ID = 1398037570
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
@@ -2464,7 +2464,7 @@ except NameError:
 def run_strokelab():
     global _STROKELAB_DIALOG
     try:
-        panel_manager = fl.YPanelManager.instance()
+        panel_manager = fl.PanelManager()
 
         # Reuse an already registered StrokeLab panel if the script is run again.
         existing_panel = panel_manager.findPanelWidget(STROKELAB_PANEL_ID)
