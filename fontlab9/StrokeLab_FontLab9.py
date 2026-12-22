@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.47"
+BUILD_ID = "2026-12-22.48"
 STROKELAB_PANEL_ID = 1398037570
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
@@ -970,9 +970,14 @@ class StrokeLabPreview(QtGui.QWidget):
         painter.end()
 
 
-class StrokeLabDialog(QtGui.QWidget):
-    """Ordinary Qt content widget hosted inside FontLab's native YPanelWidget."""
-    def __init__(self, parent=None):
+class StrokeLabDialog(QtGui.QDialog):
+    """Resizable modeless StrokeLab window with standard minimize/maximize controls."""
+    def __init__(self):
+        parent = None
+        try:
+            parent = fl.MainWindow()
+        except Exception:
+            pass
         super(StrokeLabDialog, self).__init__(parent)
         self.store = FontStore()
         self.profiles = {"straight": Params(), "curved": Params()}
@@ -987,6 +992,14 @@ class StrokeLabDialog(QtGui.QWidget):
         self._signal_callbacks = []
         self._batch_running = False
         self._batch_cancel_requested = False
+        self.setWindowTitle("StrokeLab — FontLab 9 — build " + BUILD_ID)
+        self.setWindowFlags(
+            QtCore.Qt.Window |
+            QtCore.Qt.WindowMinimizeButtonHint |
+            QtCore.Qt.WindowMaximizeButtonHint |
+            QtCore.Qt.WindowCloseButtonHint
+        )
+        self.setSizeGripEnabled(True)
         self.setMinimumSize(680, 480)
         self.resize(1000, 780)
 
@@ -1106,7 +1119,7 @@ class StrokeLabDialog(QtGui.QWidget):
             (self.new_font_thin_button, "clicked", self.create_new_font_thin, "Новый шрифт — Thin"),
             (self.new_font_axes_button, "clicked", self.create_new_font_axes, "Новый шрифт — Axes"),
             (self.cancel_batch_button, "clicked", self.request_batch_cancel, "Остановить обработку"),
-            (self.close_button, "clicked", self.close_panel, "Закрыть"),
+            (self.close_button, "clicked", self.close, "Закрыть"),
         ]
         connection_errors = []
         connected_count = 0
@@ -1127,17 +1140,6 @@ class StrokeLabDialog(QtGui.QWidget):
             startup_text += "\nОшибки подключения сигналов:\n" + "\n".join(connection_errors)
         self.info.setPlainText(startup_text)
         self.preview_current_glyph()
-
-    def close_panel(self):
-        """Hide the native FontLab dock panel, not just its child content widget."""
-        panel_widget = _member_value(self, "parent", None)
-        if panel_widget is not None:
-            try:
-                fl.PanelManager().closePanel(panel_widget)
-                return
-            except Exception:
-                pass
-        self.hide()
 
     def _connect(self, widget, signal, callback, label):
         """Connect a PythonQt signal and verify that a connection was made."""
@@ -2469,51 +2471,28 @@ try:
 except NameError:
     _STROKELAB_DIALOG = None
 
-try:
-    _STROKELAB_PANEL
-except NameError:
-    _STROKELAB_PANEL = None
-
 
 def run_strokelab():
-    global _STROKELAB_DIALOG, _STROKELAB_PANEL
+    global _STROKELAB_DIALOG
     try:
-        panel_manager = fl.PanelManager()
-
-        # The YPanelWidget binding has no Python constructor in this FontLab
-        # build. FontLab creates the native panel container through CreatePanel;
-        # the script's ordinary QWidget becomes its content.
-        if _STROKELAB_PANEL is not None and _STROKELAB_DIALOG is not None:
+        # Reuse the existing modeless window if the script is run again.
+        if _STROKELAB_DIALOG is not None:
             try:
-                panel_manager.activatePanel(_STROKELAB_PANEL)
-                return _STROKELAB_PANEL
+                _STROKELAB_DIALOG.show()
+                _STROKELAB_DIALOG.raise_()
+                _STROKELAB_DIALOG.activateWindow()
+                return _STROKELAB_DIALOG
             except Exception:
                 _STROKELAB_DIALOG = None
-                _STROKELAB_PANEL = None
 
-        panel_widget = fl.CreatePanel(STROKELAB_PANEL_ID, "StrokeLab")
-        if panel_widget is None:
-            raise RuntimeError("FontLab CreatePanel() returned None.")
-
-        # Keep to the public CreatePanel() arguments. This FontLab build's
-        # PythonQt wrapper does not expose writable YPanelWidget properties.
-
-        content_widget = StrokeLabDialog(panel_widget)
-        panel_layout = _member_value(panel_widget, "layout", None)
-        if panel_layout is None:
-            panel_layout = QtGui.QVBoxLayout(panel_widget)
-        panel_layout.setContentsMargins(0, 0, 0, 0)
-        panel_layout.setSpacing(0)
-        panel_layout.addWidget(content_widget)
-
-        panel_manager.registerPanel(panel_widget)
-        panel_manager.openPanel(panel_widget)
-        panel_manager.activatePanel(panel_widget)
-
-        # Retain both wrappers only after the native panel was registered/opened.
-        _STROKELAB_PANEL = panel_widget
-        _STROKELAB_DIALOG = content_widget
-        return _STROKELAB_PANEL
+        _STROKELAB_DIALOG = StrokeLabDialog()
+        _STROKELAB_DIALOG.show()
+        try:
+            _STROKELAB_DIALOG.raise_()
+            _STROKELAB_DIALOG.activateWindow()
+        except Exception:
+            pass
+        return _STROKELAB_DIALOG
     except Exception as ex:
         try:
             QtGui.QMessageBox.critical(None, "StrokeLab", "%s: %s" % (type(ex).__name__, ex))
