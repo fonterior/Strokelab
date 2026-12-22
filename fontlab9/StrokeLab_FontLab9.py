@@ -28,7 +28,29 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.21"
+BUILD_ID = "2026-12-22.22"
+
+# Persistent diagnostic file: remains available even if FontLab crashes.
+_DIAG_LOG_PATH = os.path.join(
+    os.environ.get("TEMP") or os.environ.get("TMP") or os.path.expanduser("~"),
+    "StrokeLab_FontLab9_diagnostic.log"
+)
+
+
+def _diag_log(stage, detail=""):
+    try:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        line = "[%s] %s" % (stamp, str(stage))
+        if detail:
+            line += " | " + str(detail)
+        with open(_DIAG_LOG_PATH, "a", encoding="utf-8") as stream:
+            stream.write(line + "\n")
+            stream.flush()
+    except Exception:
+        pass
+
+
+_diag_log("script loaded", "build=%s; log=%s" % (BUILD_ID, _DIAG_LOG_PATH))
 
 # The native script intentionally has no boolean-path dependency.
 HAVE_PATHOPS = False
@@ -51,14 +73,19 @@ def _clone_font_package(source_package, purpose):
     bindings return None even for valid objects. Use package.assignData()
     first, then fgFont.copyFrom() as a fallback.
     """
+    _diag_log("clone: begin", purpose)
     errors = []
     source_id = _member_value(source_package, "id", None)
+    _diag_log("clone: source package id read", source_id)
     source_font = _member_value(source_package, "fgPackage", None)
+    _diag_log("clone: source fgPackage obtained", type(source_font).__name__ if source_font is not None else "None")
     if source_font is None:
         raise RuntimeError("Source FontLab package has no fgPackage.")
 
     try:
+        _diag_log("clone: reading source glyph names")
         source_names = set(str(name) for name in list(source_font.keys()))
+        _diag_log("clone: source glyph names read", len(source_names))
     except Exception as ex:
         raise RuntimeError("Cannot read source glyph names before copy: %s" % ex)
 
@@ -120,17 +147,25 @@ def _clone_font_package(source_package, purpose):
 
     # Preferred: allocate a new editor package, then copy the full package data.
     try:
+        _diag_log("assignData: before fl.flPackage()")
         new_package = fl.flPackage()
+        _diag_log("assignData: fl.flPackage() returned", type(new_package).__name__ if new_package is not None else "None")
         if new_package is None:
             raise RuntimeError("fl.flPackage() returned None")
         assign_data = getattr(new_package, "assignData", None)
         if not callable(assign_data):
             raise RuntimeError("flPackage.assignData is not available")
+        _diag_log("assignData: entering native assignData")
         assign_data(source_package)
+        _diag_log("assignData: native assignData returned")
+        _diag_log("assignData: before package.update()")
         new_package.update()
+        _diag_log("assignData: package.update returned")
         candidate = validate(new_package, "flPackage().assignData(source_package)")
+        _diag_log("assignData: candidate validated")
         return candidate
     except Exception as ex:
+        _diag_log("assignData: failed", "%s: %s" % (type(ex).__name__, ex))
         errors.append("flPackage().assignData: %s: %s" %
                       (type(ex).__name__, ex))
 
@@ -138,8 +173,12 @@ def _clone_font_package(source_package, purpose):
     # class of CurrentFont(). The fgFont type is not exported as fl.fgFont
     # in every FontLab 9 PythonQt build.
     try:
+        _diag_log("copyFrom fallback: resolving runtime FontGate type")
         font_type = type(source_font)
+        _diag_log("copyFrom fallback: runtime type", getattr(font_type, "__name__", repr(font_type)))
+        _diag_log("copyFrom fallback: constructing new empty font")
         new_font = font_type()
+        _diag_log("copyFrom fallback: empty font constructed", type(new_font).__name__ if new_font is not None else "None")
         if new_font is None:
             raise RuntimeError("%s() returned None" % getattr(font_type, "__name__", "fgFont"))
 
@@ -150,13 +189,19 @@ def _clone_font_package(source_package, purpose):
                 getattr(font_type, "__name__", repr(font_type))
             )
 
+        _diag_log("copyFrom fallback: ENTER copyFrom(source_font)")
         copy_from(source_font)
+        _diag_log("copyFrom fallback: copyFrom RETURNED")
         try:
+            _diag_log("copyFrom fallback: before new_font.update()")
             new_font.update()
+            _diag_log("copyFrom fallback: new_font.update returned")
         except Exception:
             pass
 
+        _diag_log("copyFrom fallback: before fl.flPackage(new_font)")
         candidate = fl.flPackage(new_font)
+        _diag_log("copyFrom fallback: package wrapper created", type(candidate).__name__ if candidate is not None else "None")
         if candidate is None:
             raise RuntimeError("fl.flPackage(copied FontGate font) returned None")
 
@@ -195,6 +240,7 @@ def _clone_font_package(source_package, purpose):
         )
         return candidate
     except Exception as ex:
+        _diag_log("copyFrom fallback: failed", "%s: %s" % (type(ex).__name__, ex))
         errors.append("runtime fgFont type + copyFrom: %s: %s" %
                       (type(ex).__name__, ex))
 
@@ -1749,13 +1795,16 @@ class StrokeLabDialog(QtGui.QDialog):
         )
 
         try:
+            _diag_log("new font: starting independent package clone", "mode=%s; glyphs=%d" % (mode, total))
             # Clone the complete FontLab package, including masters, layers,
             # metadata and font data. The helper validates object identity and
             # the complete glyph-name set before any copy is activated.
             target_package = _clone_font_package(
                 source_package, "new Thin/Axes font"
             )
+            _diag_log("new font: package clone returned")
             target_font = _member_value(target_package, "fgPackage", None)
+            _diag_log("new font: cloned fgPackage obtained")
             if target_font is None:
                 raise RuntimeError("Validated cloned package has no FontGate font.")
 
@@ -1768,11 +1817,18 @@ class StrokeLabDialog(QtGui.QDialog):
                 )
 
             # Register and activate the cloned document through the workspace API.
+            _diag_log("new font: before flWorkspace.instance()")
             workspace = fl.flWorkspace.instance()
+            _diag_log("new font: workspace instance obtained")
             if not workspace.hasPackage(target_package):
+                _diag_log("new font: before workspace.addPackage()")
                 workspace.addPackage(target_package)
+                _diag_log("new font: workspace.addPackage() returned")
+            _diag_log("new font: before setting workspace.currentPackage")
             workspace.currentPackage = target_package
+            _diag_log("new font: workspace.currentPackage set")
             self._process_events()
+            _diag_log("new font: process events completed")
 
             active_package = _member_value(workspace, "currentPackage", None)
             active_font = fl.CurrentFont()
@@ -1923,6 +1979,7 @@ class StrokeLabDialog(QtGui.QDialog):
             pass
 
     def create_new_font_thin(self):
+        _diag_log("UI: create_new_font_thin clicked")
         try:
             self._create_independent_font("thin")
         except Exception:
@@ -1933,6 +1990,7 @@ class StrokeLabDialog(QtGui.QDialog):
             self._set_batch_controls(False)
 
     def create_new_font_axes(self):
+        _diag_log("UI: create_new_font_axes clicked")
         try:
             self._create_independent_font("axes")
         except Exception:
