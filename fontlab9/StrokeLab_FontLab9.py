@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.48"
+BUILD_ID = "2026-12-22.49"
 STROKELAB_PANEL_ID = 1398037570
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
@@ -4329,18 +4329,109 @@ def _axis_samples(s: "Stroke", step: float) -> List[Pt]:
     return pts
 
 
+def _widths_on_axis(s: "Stroke", pts: List[Pt]) -> List[float]:
+    """Интерполирует измеренную толщину по длине оси, а не по евклидову расстоянию.
+
+    Профиль Stroke.prof содержит реальные измерения толщины в точках середины A-B.
+    Сначала каждое измерение проецируется на ближайший сегмент оси и получает координату
+    вдоль её длины. Затем значения сортируются и интерполируются только между соседними
+    участками профиля. Это не даёт близким в пространстве, но далёким вдоль оси частям
+    петли или изгиба влиять на толщину друг друга.
+    """
+    if not pts:
+        return []
+    if len(pts) == 1:
+        return [s.w_mean]
+    if not s.prof:
+        return [s.w_mean] * len(pts)
+
+    cumulative = [0.0]
+    for a_, b_ in zip(pts, pts[1:]):
+        cumulative.append(cumulative[-1] + dist(a_, b_))
+    if cumulative[-1] <= 1e-9:
+        return [s.w_mean] * len(pts)
+
+    projected = []
+    for p, width in s.prof:
+        try:
+            width = float(width)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(width) or width <= 0.0:
+            continue
+        best_d2 = float("inf")
+        best_u = 0.0
+        for i, (a_, b_) in enumerate(zip(pts, pts[1:])):
+            dx, dy = b_[0] - a_[0], b_[1] - a_[1]
+            seg2 = dx * dx + dy * dy
+            if seg2 <= 1e-12:
+                continue
+            t = max(0.0, min(1.0, ((p[0] - a_[0]) * dx + (p[1] - a_[1]) * dy) / seg2))
+            px, py = a_[0] + t * dx, a_[1] + t * dy
+            d2 = (p[0] - px) ** 2 + (p[1] - py) ** 2
+            if d2 < best_d2:
+                best_d2 = d2
+                best_u = cumulative[i] + t * math.sqrt(seg2)
+        if math.isfinite(best_d2):
+            projected.append((best_u, width))
+
+    if not projected:
+        return [s.w_mean] * len(pts)
+
+    projected.sort(key=lambda item: item[0])
+
+    # Несколько измерений могут попасть почти в одну позицию оси. Объединяем
+    # только такие совпадающие позиции медианой, не сглаживая весь профиль.
+    merge_eps = max(0.05, min(0.5, abs(s.w_mean) * 0.02))
+    groups = []
+    for u, width in projected:
+        if not groups or u - groups[-1][-1][0] > merge_eps:
+            groups.append([])
+        groups[-1].append((u, width))
+
+    profile = []
+    for group in groups:
+        us = sorted(item[0] for item in group)
+        ws = sorted(item[1] for item in group)
+        mid = len(ws) // 2
+        median_width = ws[mid] if len(ws) % 2 else 0.5 * (ws[mid - 1] + ws[mid])
+        profile.append((us[len(us) // 2], median_width))
+
+    if len(profile) == 1:
+        return [profile[0][1]] * len(pts)
+
+    widths = []
+    j = 0
+    for u in cumulative:
+        if u <= profile[0][0]:
+            widths.append(profile[0][1])
+            continue
+        if u >= profile[-1][0]:
+            widths.append(profile[-1][1])
+            continue
+        while j < len(profile) - 2 and profile[j + 1][0] < u:
+            j += 1
+        u0, w0 = profile[j]
+        u1, w1 = profile[j + 1]
+        if u1 - u0 <= 1e-9:
+            widths.append(w1)
+        else:
+            t = (u - u0) / (u1 - u0)
+            widths.append(w0 + (w1 - w0) * t)
+    return widths
+
+
 def _width_at(s: "Stroke", pt: Pt) -> float:
-    """Толщина штриха в точке оси: по двум ближайшим измеренным отрезкам A-B."""
-    prof = s.prof
-    if not prof:
+    """Толщина в произвольной точке: профиль сначала привязывается к длине оси."""
+    if not s.prof:
         return s.w_mean
-    best = sorted(prof, key=lambda m: (m[0][0] - pt[0]) ** 2 + (m[0][1] - pt[1]) ** 2)[:2]
-    if len(best) == 1:
-        return best[0][1]
-    d0, d1 = dist(best[0][0], pt), dist(best[1][0], pt)
-    if d0 + d1 < 1e-9:
-        return best[0][1]
-    return (best[0][1] * d1 + best[1][1] * d0) / (d0 + d1)
+    step = max(1.0, abs(s.w_mean) / 8.0)
+    pts = _axis_samples(s, step)
+    if not pts:
+        return s.w_mean
+    widths = _widths_on_axis(s, pts)
+    idx = min(range(len(pts)), key=lambda i: (pts[i][0] - pt[0]) ** 2 + (pts[i][1] - pt[1]) ** 2)
+    return widths[idx]
 
 
 def _seg_ray(p: Pt, d: Pt, a: Pt, b: Pt) -> Optional[Tuple[float, float]]:
@@ -6722,13 +6813,16 @@ def _build_ribbons(a: "Analysis", strokes: List["Stroke"], corners, factor: floa
         if closed and dist(pts[0], pts[-1]) < 1.0:
             pts = pts[:-1]
         n = len(pts)
+        # Для открытых штрихов вычисляем профиль один раз на всю ось.
+        # Замкнутые контуры оставляем на прежнем пути, чтобы не менять шов замыкания.
+        widths = [_width_at(s, q) for q in pts] if closed else _widths_on_axis(s, pts)
         left: List[Pt] = []
         right: List[Pt] = []
         for k, q in enumerate(pts):
             a_ = pts[(k - 1) % n] if closed else pts[max(k - 1, 0)]
             b_ = pts[(k + 1) % n] if closed else pts[min(k + 1, n - 1)]
             t = vunit(vsub(b_, a_)) or (1.0, 0.0)
-            hw = 0.5 * wf(_width_at(s, q))
+            hw = 0.5 * wf(widths[k])
             left.append((q[0] - t[1] * hw, q[1] + t[0] * hw))
             right.append((q[0] + t[1] * hw, q[1] - t[0] * hw))
         if closed:
@@ -6750,7 +6844,7 @@ def _build_ribbons(a: "Analysis", strokes: List["Stroke"], corners, factor: floa
                     if abs(den) < 0.25:
                         continue  # торец почти параллелен оси: оставляем перпендикулярный срез
                     lam = vcross(vsub(H, side[L_i]), dc) / den
-                    lim = 1.5 * wf(_width_at(s, pts[k0])) + 1.0
+                    lim = 1.5 * wf(widths[k0]) + 1.0
                     if abs(lam) <= lim:
                         side[L_i] = (side[L_i][0] + t_out[0] * lam, side[L_i][1] + t_out[1] * lam)
             if fit_ink and len(left) >= 2:
