@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.26"
+BUILD_ID = "2026-12-22.27"
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
 _DIAG_LOG_PATH = os.path.join(
@@ -1628,22 +1628,16 @@ class StrokeLabDialog(QtGui.QDialog):
 
     def _replace_master_outlines(self, target_package, glyph_name,
                                  source_layer_name, title):
-        """Transfer prepared StrokeLab shapes into the master and remove the temporary layer."""
+        """Replace a master layer drawing from a prepared FontGate layer in one native call."""
         trace = bool(self.store.display_order) and glyph_name == self.store.display_order[0]
         if trace:
-            _diag_log("transfer first glyph: _replace_master_outlines entered", glyph_name)
-            _diag_log("transfer first glyph: before target_package.findName")
+            _diag_log("transfer first glyph: assignFgLayer path entered", glyph_name)
+
         glyph = target_package.findName(glyph_name)
-        if trace:
-            _diag_log("transfer first glyph: target_package.findName returned", bool(glyph))
         if not glyph:
             raise RuntimeError("Copied font has no glyph: " + glyph_name)
 
-        if trace:
-            _diag_log("transfer first glyph: before master glyph.findLayer", self.store.layer_name)
         master_layer = glyph.findLayer(self.store.layer_name)
-        if trace:
-            _diag_log("transfer first glyph: master glyph.findLayer returned", bool(master_layer))
         if not master_layer:
             raise RuntimeError(
                 "Copied glyph %s has no master layer %s." %
@@ -1652,33 +1646,35 @@ class StrokeLabDialog(QtGui.QDialog):
         if bool(_member_value(master_layer, "isLocked", False)):
             raise RuntimeError("Master layer is locked: " + glyph_name)
 
-        if trace:
-            _diag_log("transfer first glyph: before derived glyph.findLayer", source_layer_name)
         derived_layer = glyph.findLayer(source_layer_name)
-        if trace:
-            _diag_log("transfer first glyph: derived glyph.findLayer returned", bool(derived_layer))
         if not derived_layer:
-            self._discard_all_generated_layers(target_package, glyph_name)
-            return None
-        if trace:
-            _diag_log("transfer first glyph: before reading derived shapes")
-        derived_shapes = list(_member_value(derived_layer, "shapes", []) or [])
-        if trace:
-            _diag_log("transfer first glyph: derived shapes read", len(derived_shapes))
-        replacement_shapes = []
-        for shape in derived_shapes:
-            contours = list(_member_value(shape, "contours", []) or [])
-            if contours:
-                replacement_shapes.append(shape)
-        if trace:
-            _diag_log("transfer first glyph: replacement shape count", len(replacement_shapes))
-        if not replacement_shapes:
             if trace:
-                _diag_log("transfer first glyph: no replacement contours; entering cleanup")
+                _diag_log("transfer first glyph: no prepared Thin layer; keep master unchanged")
             self._discard_all_generated_layers(target_package, glyph_name)
             return None
 
-        old_outline_shapes = []
+        # Confirm that the prepared service layer contains real contours.
+        derived_shapes = list(_member_value(derived_layer, "shapes", []) or [])
+        expected_contours = 0
+        expected_nodes = 0
+        for shape in derived_shapes:
+            for contour in list(_member_value(shape, "contours", []) or []):
+                expected_contours += 1
+                expected_nodes += len(list(_member_value(contour, "nodes", []) or []))
+
+        if trace:
+            _diag_log("transfer first glyph: prepared layer geometry",
+                      "shapes=%d; contours=%d; nodes=%d" %
+                      (len(derived_shapes), expected_contours, expected_nodes))
+
+        if expected_contours <= 0 or expected_nodes <= 0:
+            if trace:
+                _diag_log("transfer first glyph: prepared layer is empty; keep master unchanged")
+            self._discard_all_generated_layers(target_package, glyph_name)
+            return None
+
+        # Keep the conservative protection for composite glyphs. StrokeLab
+        # does not generate replacements for component-based master outlines.
         for shape_index, shape in enumerate(
                 list(_member_value(master_layer, "shapes", []) or [])):
             if (bool(_member_value(shape, "isComponent", False)) or
@@ -1687,82 +1683,75 @@ class StrokeLabDialog(QtGui.QDialog):
                     "Master glyph %s contains a component/composite shape at index %d; "
                     "it was left unchanged." % (glyph_name, shape_index)
                 )
-            if list(_member_value(shape, "contours", []) or []):
-                old_outline_shapes.append(shape)
 
-        # Clone source shapes so the derived layer and master do not share
-        # the same native objects. This preserves open/closed state and handles.
-        new_shapes = []
-        for shape_index, source_shape in enumerate(replacement_shapes):
-            try:
-                if trace:
-                    _diag_log("transfer first glyph: before cloneTopLevel", shape_index)
-                cloned_shape = source_shape.cloneTopLevel()
-                if trace:
-                    _diag_log("transfer first glyph: cloneTopLevel returned", bool(cloned_shape))
-            except Exception as ex:
-                raise RuntimeError(
-                    "Cannot clone shape %d from %s for %s: %s" %
-                    (shape_index + 1, source_layer_name, glyph_name, ex)
-                )
-            if cloned_shape is None:
-                raise RuntimeError(
-                    "FontLab returned an empty shape clone for " + glyph_name
-                )
-            new_shapes.append(cloned_shape)
+        # flLayer.assignFgLayer() accepts the underlying FontGate fgLayer.
+        # Locate the source FontGate layer in the ORIGINAL font; this avoids
+        # cloning flShape objects or adding/removing shapes one by one.
+        source_editor_glyph = self.store.package.findName(glyph_name)
+        if not source_editor_glyph:
+            raise RuntimeError("Source font has no glyph: " + glyph_name)
+        source_fg_glyph = _member_value(source_editor_glyph, "fgGlyph", None)
+        if source_fg_glyph is None:
+            raise RuntimeError("Source glyph has no FontGate fgGlyph: " + glyph_name)
+
+        source_fg_layers = list(_member_value(source_fg_glyph, "layers", []) or [])
+        source_fg_layer = None
+        for candidate_layer in source_fg_layers:
+            layer_name = str(_member_value(candidate_layer, "name", "") or "")
+            if layer_name == source_layer_name:
+                source_fg_layer = candidate_layer
+                break
+
+        if source_fg_layer is None:
+            raise RuntimeError(
+                "FontGate layer %s was not found in source glyph %s." %
+                (source_layer_name, glyph_name)
+            )
+
+        source_fg_contours = int(_member_value(source_fg_layer, "countContours", 0) or 0)
+        source_fg_nodes = int(_member_value(source_fg_layer, "countNodes", 0) or 0)
+        if trace:
+            _diag_log("transfer first glyph: source FontGate layer found",
+                      "contours=%d; nodes=%d" % (source_fg_contours, source_fg_nodes))
+        if source_fg_contours <= 0 or source_fg_nodes <= 0:
+            raise RuntimeError(
+                "FontGate source layer %s is empty for %s." %
+                (source_layer_name, glyph_name)
+            )
 
         before = False
-        added_shapes = []
-        removed_shapes = []
-        derived_layer_removed = False
         try:
             if trace:
-                _diag_log("transfer first glyph: before notifyChangesApplied for outline replace")
+                _diag_log("transfer first glyph: before notifyChangesApplied")
             fl.flItems.notifyChangesApplied(title, [master_layer, glyph])
             before = True
             if trace:
                 _diag_log("transfer first glyph: notifyChangesApplied returned")
 
-            # Add and verify the replacement geometry before removing the old
-            # outlines. A failed add therefore cannot leave the glyph blank.
-            for new_shape_index, new_shape in enumerate(new_shapes):
-                if trace:
-                    _diag_log("transfer first glyph: before master_layer.addShape", new_shape_index)
-                master_layer.addShape(new_shape)
-                added_shapes.append(new_shape)
-                if trace:
-                    _diag_log("transfer first glyph: master_layer.addShape returned", new_shape_index)
-
+            # Replace only drawing shapes. Keep master metrics, anchors, guides,
+            # hints and TrueType instructions from the original master layer.
             if trace:
-                _diag_log("transfer first glyph: before master layer readback")
-            readback = list(_member_value(master_layer, "shapes", []) or [])
-            if trace:
-                _diag_log("transfer first glyph: master layer readback returned", len(readback))
-            contour_shape_count = sum(
-                1 for shape in readback
-                if list(_member_value(shape, "contours", []) or [])
+                _diag_log("transfer first glyph: ENTER master_layer.assignFgLayer")
+            master_layer.assignFgLayer(
+                source_fg_layer, False, False, False, True, False
             )
-            expected_before_removal = len(old_outline_shapes) + len(new_shapes)
-            if contour_shape_count < expected_before_removal:
-                raise RuntimeError(
-                    "FontLab readback found %d contour-bearing shapes; expected at least %d "
-                    "for %s." %
-                    (contour_shape_count, expected_before_removal, glyph_name)
-                )
-
-            for old_shape_index, old_shape in enumerate(old_outline_shapes):
-                if trace:
-                    _diag_log("transfer first glyph: before master_layer.removeShape", old_shape_index)
-                master_layer.removeShape(old_shape)
-                removed_shapes.append(old_shape)
-                if trace:
-                    _diag_log("transfer first glyph: master_layer.removeShape returned", old_shape_index)
-
             if trace:
-                _diag_log("transfer first glyph: before final master layer readback")
+                _diag_log("transfer first glyph: assignFgLayer RETURNED")
+
+            try:
+                master_layer.update()
+            except Exception as ex:
+                if trace:
+                    _diag_log("transfer first glyph: master_layer.update failed", ex)
+            try:
+                glyph.update()
+            except Exception as ex:
+                if trace:
+                    _diag_log("transfer first glyph: glyph.update failed", ex)
+
+            # Read back the master layer to ensure the old bold drawing was
+            # replaced by the prepared thin drawing rather than appended.
             final_shapes = list(_member_value(master_layer, "shapes", []) or [])
-            if trace:
-                _diag_log("transfer first glyph: final master layer readback returned", len(final_shapes))
             final_contours = 0
             final_nodes = 0
             for shape in final_shapes:
@@ -1771,31 +1760,31 @@ class StrokeLabDialog(QtGui.QDialog):
                 for contour in contours:
                     final_nodes += len(list(_member_value(contour, "nodes", []) or []))
 
-            expected_contours = sum(
-                int(_member_value(shape, "contoursCount", 0) or 0)
-                for shape in new_shapes
-            )
-            if final_contours < expected_contours or final_nodes <= 0:
+            if trace:
+                _diag_log("transfer first glyph: master readback after assignFgLayer",
+                          "shapes=%d; contours=%d; nodes=%d" %
+                          (len(final_shapes), final_contours, final_nodes))
+
+            if final_contours != expected_contours or final_nodes != expected_nodes:
                 raise RuntimeError(
-                    "Readback mismatch for %s: expected at least %d replacement contours, "
-                    "found %d contours and %d nodes." %
-                    (glyph_name, expected_contours, final_contours, final_nodes)
+                    "Layer replacement readback mismatch for %s: source has %d contours/%d nodes, "
+                    "master has %d contours/%d nodes." %
+                    (glyph_name, expected_contours, expected_nodes, final_contours, final_nodes)
                 )
 
-            # The temporary StrokeLab layer has been transferred into the
-            # master outline; remove it from the derived font copy.
+            # The thin drawing is now the real master outline; temporary
+            # service layers can be removed from the COPY.
             if trace:
-                _diag_log("transfer first glyph: before removing derived layer", source_layer_name)
+                _diag_log("transfer first glyph: before removing prepared layer", source_layer_name)
             glyph.removeLayer(derived_layer)
-            derived_layer_removed = True
             if trace:
-                _diag_log("transfer first glyph: derived layer removed")
+                _diag_log("transfer first glyph: prepared layer removed")
             if glyph.findLayer(source_layer_name):
                 raise RuntimeError(
                     "Temporary layer %s could not be removed from %s." %
                     (source_layer_name, glyph_name)
                 )
-            # Remove the other StrokeLab helper layer too, if it exists.
+
             other_layer_name = (
                 "StrokeLab Axes" if source_layer_name == "StrokeLab Thin"
                 else "StrokeLab Thin"
@@ -1811,41 +1800,22 @@ class StrokeLabDialog(QtGui.QDialog):
 
             try:
                 fl.Update(glyph)
-            except Exception:
-                pass
+            except Exception as ex:
+                if trace:
+                    _diag_log("transfer first glyph: fl.Update failed", ex)
+
             return {
-                "shapes": len(new_shapes),
-                "old_shapes_removed": len(removed_shapes),
+                "shapes": len(final_shapes),
+                "old_shapes_removed": "replaced by assignFgLayer",
                 "contours": final_contours,
                 "nodes": final_nodes,
             }
-
-        except Exception:
-            # Best-effort rollback within the derived copy; the source font is
-            # never touched by this operation.
-            if derived_layer_removed:
-                try:
-                    glyph.addLayer(derived_layer)
-                except Exception:
-                    pass
-            for shape in added_shapes:
-                try:
-                    master_layer.removeShape(shape)
-                except Exception:
-                    pass
-            for shape in removed_shapes:
-                try:
-                    master_layer.addShape(shape)
-                except Exception:
-                    pass
-            raise
         finally:
             if before:
                 try:
                     fl.flItems.notifyChangesApplied(title, [master_layer, glyph])
                 except Exception:
                     pass
-
     def _create_independent_font(self, mode):
         """Clone the complete FontLab package and transfer a prepared StrokeLab layer."""
         if self._batch_running:
