@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.8"
+BUILD_ID = "2026-12-22.9"
 
 # The native script intentionally has no boolean-path dependency.
 HAVE_PATHOPS = False
@@ -1189,6 +1189,40 @@ class StrokeLabDialog(QtGui.QDialog):
         except Exception:
             pass
 
+    def _discard_generated_layer(self, target_package, glyph_name, layer_name):
+        """Remove a temporary StrokeLab output layer from the derived font copy."""
+        glyph = target_package.findName(glyph_name) if target_package else None
+        if not glyph:
+            return False
+        layer = glyph.findLayer(layer_name)
+        if not layer:
+            return False
+        before = False
+        try:
+            fl.flItems.notifyChangesApplied(
+                "StrokeLab: удалить временный слой", [glyph]
+            )
+            before = True
+            glyph.removeLayer(layer)
+            if glyph.findLayer(layer_name):
+                raise RuntimeError(
+                    "FontLab did not remove temporary layer %s from %s." %
+                    (layer_name, glyph_name)
+                )
+            try:
+                fl.Update(glyph)
+            except Exception:
+                pass
+            return True
+        finally:
+            if before:
+                try:
+                    fl.flItems.notifyChangesApplied(
+                        "StrokeLab: удалить временный слой", [glyph]
+                    )
+                except Exception:
+                    pass
+
     def _replace_master_outlines(self, target_package, glyph_name,
                                  source_layer_name, title):
         """Transfer prepared StrokeLab shapes into the master and remove the temporary layer."""
@@ -1215,6 +1249,9 @@ class StrokeLabDialog(QtGui.QDialog):
             if contours:
                 replacement_shapes.append(shape)
         if not replacement_shapes:
+            self._discard_generated_layer(
+                target_package, glyph_name, source_layer_name
+            )
             return None
 
         old_outline_shapes = []
@@ -1494,7 +1531,17 @@ class StrokeLabDialog(QtGui.QDialog):
                         changed += 1
                     processed += 1
                 except Exception as ex:
-                    failed.append("%s: %s: %s" % (name, type(ex).__name__, ex))
+                    cleanup_note = ""
+                    try:
+                        self._discard_generated_layer(
+                            target_package, name, source_layer_name
+                        )
+                    except Exception as cleanup_error:
+                        cleanup_note = " (temporary layer cleanup failed: %s)" % cleanup_error
+                    failed.append(
+                        "%s: %s: %s%s" %
+                        (name, type(ex).__name__, ex, cleanup_note)
+                    )
                     processed += 1
                     skipped += 1
 
@@ -1611,7 +1658,7 @@ class StrokeLabDialog(QtGui.QDialog):
             )
             self._set_batch_controls(False)
 
-te_all_thin_layers(self):
+    def create_all_thin_layers(self):
         try:
             self._create_layers_for_all_glyphs("thin")
         except Exception:
