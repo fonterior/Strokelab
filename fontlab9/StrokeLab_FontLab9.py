@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.24"
+BUILD_ID = "2026-12-22.25"
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
 _DIAG_LOG_PATH = os.path.join(
@@ -66,7 +66,7 @@ def _member_value(obj, name, default=None):
         return default
 
 
-def _clone_font_package(source_package, purpose):
+def _clone_font_package(source_package, purpose, return_font_owner=False):
     """Create an independent FontLab package using explicit copy APIs.
 
     In some FontLab 9 builds, the generic flObject.clone()/cloneObject()
@@ -163,6 +163,12 @@ def _clone_font_package(source_package, purpose):
         _diag_log("assignData: package.update returned")
         candidate = validate(new_package, "flPackage().assignData(source_package)")
         _diag_log("assignData: candidate validated")
+        if return_font_owner:
+            # Keep the underlying FontGate font wrapper alive in the caller.
+            owner = _member_value(candidate, "fgPackage", None)
+            _diag_log("assignData: retaining FontGate owner",
+                      type(owner).__name__ if owner is not None else "None")
+            return candidate, owner
         return candidate
     except Exception as ex:
         _diag_log("assignData: failed", "%s: %s" % (type(ex).__name__, ex))
@@ -277,6 +283,13 @@ def _clone_font_package(source_package, purpose):
             candidate,
             "type(source_fgFont)().copyFrom(source_fgFont), package metadata"
         )
+        if return_font_owner:
+            # flPackage(fgFont) does not reliably keep the PythonQt fgFont
+            # wrapper alive after this helper returns. Retain the exact object
+            # passed to flPackage() for as long as the cloned package is used.
+            _diag_log("copyFrom fallback: returning package with retained fgFont owner",
+                      type(new_font).__name__)
+            return candidate, new_font
         return candidate
     except Exception as ex:
         _diag_log("copyFrom fallback: failed", "%s: %s" % (type(ex).__name__, ex))
@@ -1824,6 +1837,7 @@ class StrokeLabDialog(QtGui.QDialog):
         cancelled = False
         started = time.perf_counter()
         target_package = None
+        target_font_owner = None
         workspace = None
 
         self._batch_cancel_requested = False
@@ -1838,12 +1852,14 @@ class StrokeLabDialog(QtGui.QDialog):
             # Clone the complete FontLab package, including masters, layers,
             # metadata and font data. The helper validates object identity and
             # the complete glyph-name set before any copy is activated.
-            target_package = _clone_font_package(
-                source_package, "new Thin/Axes font"
+            target_package, target_font_owner = _clone_font_package(
+                source_package, "new Thin/Axes font", return_font_owner=True
             )
-            _diag_log("new font: package clone returned")
-            target_font = _member_value(target_package, "fgPackage", None)
-            _diag_log("new font: cloned fgPackage obtained")
+            _diag_log("new font: package clone returned",
+                      "retained font owner=%s" %
+                      (type(target_font_owner).__name__ if target_font_owner is not None else "None"))
+            target_font = target_font_owner
+            _diag_log("new font: using retained FontGate font owner")
             if target_font is None:
                 raise RuntimeError("Validated cloned package has no FontGate font.")
 
