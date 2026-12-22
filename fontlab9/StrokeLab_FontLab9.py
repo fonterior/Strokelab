@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.43"
+BUILD_ID = "2026-12-22.44"
 STROKELAB_PANEL_ID = 1398037570
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
@@ -2480,23 +2480,29 @@ def run_strokelab():
                 _STROKELAB_DIALOG = None
                 _STROKELAB_PANEL = None
 
-        _STROKELAB_PANEL = fl.CreatePanel(STROKELAB_PANEL_ID, "StrokeLab")
-        if _STROKELAB_PANEL is None:
+        panel_widget = fl.CreatePanel(STROKELAB_PANEL_ID, "StrokeLab")
+        if panel_widget is None:
             raise RuntimeError("FontLab CreatePanel() returned None.")
 
-        _STROKELAB_PANEL.title = "StrokeLab"
-        _STROKELAB_PANEL.defaultEdge = 2
-        _STROKELAB_PANEL.minimumPanelSize = QtCore.QSize(680, 480)
+        panel_widget.title = "StrokeLab"
+        panel_widget.defaultEdge = 2
+        panel_widget.minimumPanelSize = QtCore.QSize(680, 480)
 
-        _STROKELAB_DIALOG = StrokeLabDialog(_STROKELAB_PANEL)
-        panel_layout = QtGui.QVBoxLayout(_STROKELAB_PANEL)
+        content_widget = StrokeLabDialog(panel_widget)
+        panel_layout = _member_value(panel_widget, "layout", None)
+        if panel_layout is None:
+            panel_layout = QtGui.QVBoxLayout(panel_widget)
         panel_layout.setContentsMargins(0, 0, 0, 0)
         panel_layout.setSpacing(0)
-        panel_layout.addWidget(_STROKELAB_DIALOG)
+        panel_layout.addWidget(content_widget)
 
-        panel_manager.registerPanel(_STROKELAB_PANEL)
-        panel_manager.openPanel(_STROKELAB_PANEL)
-        panel_manager.activatePanel(_STROKELAB_PANEL)
+        panel_manager.registerPanel(panel_widget)
+        panel_manager.openPanel(panel_widget)
+        panel_manager.activatePanel(panel_widget)
+
+        # Retain both wrappers only after the native panel was registered/opened.
+        _STROKELAB_PANEL = panel_widget
+        _STROKELAB_DIALOG = content_widget
         return _STROKELAB_PANEL
     except Exception as ex:
         try:
