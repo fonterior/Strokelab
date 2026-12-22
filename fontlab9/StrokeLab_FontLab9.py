@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.50"
+BUILD_ID = "2026-12-22.51"
 STROKELAB_PANEL_ID = 1398037570
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
@@ -1227,12 +1227,26 @@ class StrokeLabDialog(QtGui.QDialog):
         return page
 
     def _save_profile_values(self):
+        """Commit visible Qt editor text, then copy every control into its profile."""
+        saved_profiles = {}
         for key, prm in self.profiles.items():
+            saved_values = {}
             for item in fields(Params):
                 name = item.name
                 widget = self.param_widgets.get((key, name))
                 if widget is None:
                     continue
+
+                # QAbstractSpinBox may still hold uncommitted text in its line edit.
+                # Interpret it explicitly before reading value(), especially when the
+                # user clicks Analyze immediately after typing a new thickness value.
+                try:
+                    interpret_text = getattr(widget, "interpretText", None)
+                    if callable(interpret_text):
+                        interpret_text()
+                except Exception:
+                    pass
+
                 current = getattr(prm, name)
                 if isinstance(current, bool):
                     value = bool(_member_value(widget, "isChecked", False))
@@ -1240,7 +1254,16 @@ class StrokeLabDialog(QtGui.QDialog):
                     value = int(_member_value(widget, "value", current))
                 else:
                     value = float(_member_value(widget, "value", current))
+                    if not math.isfinite(value):
+                        value = float(current)
+
                 setattr(prm, name, value)
+                saved_values[name] = value
+
+            saved_profiles[key] = saved_values
+
+        self._last_saved_profile_values = saved_profiles
+        return saved_profiles
 
     def _glyph_name(self):
         return str(_member_value(self.glyph_combo, "currentText", "") or "")
@@ -1299,6 +1322,17 @@ class StrokeLabDialog(QtGui.QDialog):
             name = self._glyph_name()
             raw, result = self._analyze_glyph(name)
             active_profile = self.profiles[result.glyph_class]
+            _diag_log(
+                "analysis profile",
+                "glyph=%s; profile=%s; thin_ratio=%.4f; max_dev=%.2f; "
+                "disc_slack=%.3f; node_merge=%.3f; line_merge_off=%.3f; "
+                "gap_factor=%.3f" % (
+                    name, result.glyph_class, active_profile.thin_ratio,
+                    active_profile.max_dev, active_profile.disc_slack,
+                    active_profile.node_merge, active_profile.line_merge_off,
+                    active_profile.gap_factor
+                )
+            )
             options = ExportOptions(mode="thin", thin_ratio=active_profile.thin_ratio,
                                     use_pathops=False)
             predicted = glyph_contours(result, options)
@@ -1312,6 +1346,9 @@ class StrokeLabDialog(QtGui.QDialog):
                 self.store.describe(name),
                 "Класс: %s; применён профиль: %s" %
                 ("только прямые" if result.glyph_class == "straight" else "есть кривые", result.glyph_class),
+                "Измеренная средняя толщина штриха: %.1f ед.; тонкое начертание: %.1f%% (≈ %.1f ед.)" %
+                (result.mean_w, active_profile.thin_ratio * 100.0,
+                 result.mean_w * active_profile.thin_ratio),
                 "Контуров: %d; рёбер: %d (прямых %d, кривых %d)" %
                 (counts["contours"], counts["edges"], counts["lines"], counts["curves"]),
                 "Выпуклых углов: %d; вогнутых: %d; перегибов: %d" %
