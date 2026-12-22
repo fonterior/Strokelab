@@ -26,7 +26,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.4"
+BUILD_ID = "2026-12-22.5"
 
 # The native script intentionally has no boolean-path dependency.
 HAVE_PATHOPS = False
@@ -545,6 +545,13 @@ class StrokeLabDialog(QtGui.QDialog):
         action_row.addWidget(self.close_button)
         root.addLayout(action_row)
 
+        batch_row = QtGui.QHBoxLayout()
+        self.all_thin_button = QtGui.QPushButton("Thin — весь шрифт")
+        self.all_axes_button = QtGui.QPushButton("Axes — весь шрифт")
+        batch_row.addWidget(self.all_thin_button)
+        batch_row.addWidget(self.all_axes_button)
+        root.addLayout(batch_row)
+
         self.info = QtGui.QPlainTextEdit()
         self.info.setReadOnly(True)
         self.info.setMaximumHeight(150)
@@ -554,6 +561,8 @@ class StrokeLabDialog(QtGui.QDialog):
             (self.analyze_button, "clicked", self.analyze_current, "Анализировать"),
             (self.thin_button, "clicked", self.create_thin_layer, "Создать слой StrokeLab Thin"),
             (self.axes_button, "clicked", self.create_axes_layer, "Создать слой StrokeLab Axes"),
+            (self.all_thin_button, "clicked", self.create_all_thin_layers, "Thin — весь шрифт"),
+            (self.all_axes_button, "clicked", self.create_all_axes_layers, "Axes — весь шрифт"),
             (self.close_button, "clicked", self.close, "Закрыть"),
         ]
         connection_errors = []
@@ -740,7 +749,7 @@ class StrokeLabDialog(QtGui.QDialog):
             self.info.setPlainText("Не удалось показать подтверждение перезаписи; слой не изменён.")
             return False
 
-    def _write_layer(self, layer_name, segment_paths, closed, title):
+    def _write_layer(self, layer_name, segment_paths, closed, title, ask_overwrite=True, activate=True):
         if not self.analysis or not self.current_name:
             if not self.analyze_current():
                 return
@@ -755,8 +764,8 @@ class StrokeLabDialog(QtGui.QDialog):
         existing_shapes = list(_member_value(layer, "shapes", []) or []) if layer else []
         if layer and bool(_member_value(layer, "isLocked", False)):
             raise RuntimeError("Output layer is locked. Unlock it in FontLab first.")
-        if not self._ask_overwrite(layer_name, len(existing_shapes)):
-            return
+        if ask_overwrite and not self._ask_overwrite(layer_name, len(existing_shapes)):
+            return False
 
         before = False
         try:
@@ -859,10 +868,11 @@ class StrokeLabDialog(QtGui.QDialog):
                 layer.isVisible = True
             except Exception:
                 pass
-            try:
-                glyph.activeLayer = layer
-            except Exception:
-                pass
+            if activate:
+                try:
+                    glyph.activeLayer = layer
+                except Exception:
+                    pass
             try:
                 fl.Update(glyph)
             except Exception:
@@ -885,6 +895,161 @@ class StrokeLabDialog(QtGui.QDialog):
                         "Изменение могло быть частично применено. Ошибка уведомления истории: %s" %
                         notify_error
                     )
+        return True
+
+    def _confirm_batch_overwrite(self, layer_name):
+        """Ask once before replacing generated layers across the whole font."""
+        existing = 0
+        for name in self.store.display_order:
+            try:
+                glyph = self.store.package.findName(name)
+                layer = glyph.findLayer(layer_name) if glyph else None
+                if layer and list(_member_value(layer, "shapes", []) or []):
+                    existing += 1
+            except Exception:
+                continue
+        if existing <= 0:
+            return True
+        try:
+            answer = QtGui.QMessageBox.question(
+                self, "Перезаписать результаты?",
+                "Слой «%s» уже содержит фигуры у %d глифов. "
+                "Заменить их во всём шрифте?" % (layer_name, existing),
+                QtGui.QMessageBox.Yes | QtGui.QMessageBox.No,
+                QtGui.QMessageBox.No
+            )
+            return answer == QtGui.QMessageBox.Yes
+        except Exception:
+            self.info.setPlainText(
+                "Не удалось показать подтверждение пакетной перезаписи. Ничего не изменено."
+            )
+            return False
+
+    def _process_events(self):
+        try:
+            QtGui.QApplication.processEvents()
+        except Exception:
+            try:
+                QtCore.QCoreApplication.processEvents()
+            except Exception:
+                pass
+
+    def _create_layers_for_all_glyphs(self, mode):
+        """Generate Thin or Axes layers for every supported glyph in the selected master."""
+        self._save_profile_values()
+        if mode == "thin":
+            layer_name = "StrokeLab Thin"
+            title = "StrokeLab: пакетное создание Thin"
+            closed = True
+        else:
+            layer_name = "StrokeLab Axes"
+            title = "StrokeLab: пакетное создание Axes"
+            closed = False
+
+        names = list(self.store.display_order)
+        if not names:
+            self.info.setPlainText("FontLab не вернул список глифов.")
+            return
+        if not self._confirm_batch_overwrite(layer_name):
+            self.info.setPlainText("Пакетная обработка отменена; существующие слои не изменены.")
+            return
+
+        # Preserve the current single-glyph preview while the batch runs.
+        old_state = (
+            self.raw, self.analysis, self.current_name,
+            list(self.predicted), list(self.axes)
+        )
+        done = 0
+        no_geometry = 0
+        skipped = 0
+        failed = []
+        total = len(names)
+
+        for index, name in enumerate(names):
+            self.info.setPlainText(
+                "%s\nОбработка всего шрифта: %d / %d\nТекущий глиф: %s" %
+                (title, index + 1, total, name)
+            )
+            self._process_events()
+            try:
+                raw = self.store.raw(name, False)
+                result = analyze(raw, self.store.upm, self.profiles)
+                if mode == "thin":
+                    prm = self.profiles[result.glyph_class]
+                    paths = glyph_contours(
+                        result,
+                        ExportOptions(mode="thin", thin_ratio=prm.thin_ratio,
+                                      use_pathops=False)
+                    )
+                else:
+                    paths = glyph_centerline_paths(result)
+
+                if not paths:
+                    no_geometry += 1
+                    continue
+
+                self.raw = raw
+                self.analysis = result
+                self.current_name = name
+                self.predicted = glyph_contours(
+                    result,
+                    ExportOptions(mode="thin",
+                                  thin_ratio=self.profiles[result.glyph_class].thin_ratio,
+                                  use_pathops=False)
+                ) if mode == "axes" else paths
+                self.axes = glyph_centerline_paths(result)
+
+                written = self._write_layer(
+                    layer_name, paths, closed, title,
+                    ask_overwrite=False, activate=False
+                )
+                if written:
+                    done += 1
+                else:
+                    skipped += 1
+            except Exception as ex:
+                failed.append("%s: %s: %s" % (name, type(ex).__name__, ex))
+            if (index + 1) % 5 == 0 or index + 1 == total:
+                self._process_events()
+
+        self.raw, self.analysis, self.current_name = old_state[0], old_state[1], old_state[2]
+        self.predicted, self.axes = old_state[3], old_state[4]
+        self.preview.set_data(self.raw, self.analysis, self.predicted, self.axes)
+
+        summary = [
+            title,
+            "Исходный мастер: %s" % self.store.layer_name,
+            "Всего глифов: %d" % total,
+            "Слои созданы или обновлены: %d" % done,
+            "Без подходящей геометрии: %d" % no_geometry,
+            "Пропущено: %d" % skipped,
+            "Ошибок: %d" % len(failed),
+        ]
+        if failed:
+            summary.append("")
+            summary.append("Первые ошибки:")
+            summary.extend(failed[:30])
+            if len(failed) > 30:
+                summary.append("... и ещё %d" % (len(failed) - 30))
+        self.info.setPlainText("\n".join(summary))
+
+    def create_all_thin_layers(self):
+        try:
+            self._create_layers_for_all_glyphs("thin")
+        except Exception:
+            import traceback
+            self.info.setPlainText(
+                "Ошибка пакетного создания Thin:\n" + traceback.format_exc()
+            )
+
+    def create_all_axes_layers(self):
+        try:
+            self._create_layers_for_all_glyphs("axes")
+        except Exception:
+            import traceback
+            self.info.setPlainText(
+                "Ошибка пакетного создания Axes:\n" + traceback.format_exc()
+            )
 
     def create_thin_layer(self):
         self._save_profile_values()
