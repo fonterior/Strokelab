@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.7"
+BUILD_ID = "2026-12-22.8"
 
 # The native script intentionally has no boolean-path dependency.
 HAVE_PATHOPS = False
@@ -1351,11 +1351,9 @@ class StrokeLabDialog(QtGui.QDialog):
         if mode == "thin":
             title = "StrokeLab — новый шрифт Thin"
             closed = True
-            layer_label = "Thin"
         else:
             title = "StrokeLab — новый шрифт Axes"
             closed = False
-            layer_label = "Axes"
 
         names = list(self.store.display_order)
         if not names:
@@ -1423,22 +1421,18 @@ class StrokeLabDialog(QtGui.QDialog):
                     "The copy was not modified."
                 )
 
-            try:
-                fl.flItems.requestPackageBorn(target_package)
-            except Exception as ex:
-                raise RuntimeError("FontLab could not register the cloned font: %s" % ex)
+            # Register the deep-cloned package in the FontLab workspace,
+            # then make that package the active document.
+            workspace = fl.flWorkspace.instance()
+            if not workspace.hasPackage(target_package):
+                workspace.addPackage(target_package)
+            workspace.currentPackage = target_package
             self._process_events()
 
-            try:
-                fl.SetCurrentFont(target_font)
-            except Exception as ex:
-                raise RuntimeError("FontLab could not activate the cloned font: %s" % ex)
-            self._process_events()
-
+            active_package = _member_value(workspace, "currentPackage", None)
             active_font = fl.CurrentFont()
-            if active_font is None:
-                raise RuntimeError("FontLab did not activate the new font.")
-            active_package = fl.flPackage(active_font)
+            if active_package is None or active_font is None:
+                raise RuntimeError("FontLab did not activate the cloned font.")
             active_id = _member_value(active_package, "fgId", None)
             if source_id not in (None, 0, "") and active_id not in (None, 0, ""):
                 if int(source_id) == int(active_id):
@@ -1539,8 +1533,9 @@ class StrokeLabDialog(QtGui.QDialog):
             # Setup failure: restore the original active font when possible.
             if processed == 0:
                 try:
-                    fl.SetCurrentFont(source_font)
-                    self._process_events()
+                    if "workspace" in locals():
+                        workspace.currentPackage = source_package
+                        self._process_events()
                 except Exception:
                     pass
             raise
