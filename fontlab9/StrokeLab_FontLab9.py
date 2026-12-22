@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.25"
+BUILD_ID = "2026-12-22.26"
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
 _DIAG_LOG_PATH = os.path.join(
@@ -1553,32 +1553,56 @@ class StrokeLabDialog(QtGui.QDialog):
 
     def _discard_generated_layer(self, target_package, glyph_name, layer_name):
         """Remove a temporary StrokeLab output layer from the derived font copy."""
+        trace = bool(self.store.display_order) and glyph_name == self.store.display_order[0]
+        if trace:
+            _diag_log("transfer first glyph: discard layer begin", "%s / %s" % (glyph_name, layer_name))
+            _diag_log("transfer first glyph: before package.findName")
         glyph = target_package.findName(glyph_name) if target_package else None
+        if trace:
+            _diag_log("transfer first glyph: package.findName returned", bool(glyph))
         if not glyph:
             return False
+        if trace:
+            _diag_log("transfer first glyph: before glyph.findLayer", layer_name)
         layer = glyph.findLayer(layer_name)
+        if trace:
+            _diag_log("transfer first glyph: glyph.findLayer returned", bool(layer))
         if not layer:
             return False
         before = False
         try:
+            if trace:
+                _diag_log("transfer first glyph: before notifyChangesApplied for layer removal")
             fl.flItems.notifyChangesApplied(
                 "StrokeLab: удалить временный слой", [glyph]
             )
             before = True
+            if trace:
+                _diag_log("transfer first glyph: before glyph.removeLayer", layer_name)
             glyph.removeLayer(layer)
+            if trace:
+                _diag_log("transfer first glyph: glyph.removeLayer returned", layer_name)
+                _diag_log("transfer first glyph: before layer-removal readback", layer_name)
             if glyph.findLayer(layer_name):
                 raise RuntimeError(
                     "FontLab did not remove temporary layer %s from %s." %
                     (layer_name, glyph_name)
                 )
             try:
+                if trace:
+                    _diag_log("transfer first glyph: before fl.Update after layer removal")
                 fl.Update(glyph)
-            except Exception:
-                pass
+                if trace:
+                    _diag_log("transfer first glyph: fl.Update after layer removal returned")
+            except Exception as ex:
+                if trace:
+                    _diag_log("transfer first glyph: fl.Update after layer removal failed", ex)
             return True
         finally:
             if before:
                 try:
+                    if trace:
+                        _diag_log("transfer first glyph: before final notifyChangesApplied for layer removal")
                     fl.flItems.notifyChangesApplied(
                         "StrokeLab: удалить временный слой", [glyph]
                     )
@@ -1587,20 +1611,39 @@ class StrokeLabDialog(QtGui.QDialog):
 
     def _discard_all_generated_layers(self, target_package, glyph_name):
         """Remove both temporary StrokeLab output layers from one glyph in the copy."""
+        trace = bool(self.store.display_order) and glyph_name == self.store.display_order[0]
+        if trace:
+            _diag_log("transfer first glyph: discard all helper layers begin", glyph_name)
         removed = []
         for layer_name in ("StrokeLab Thin", "StrokeLab Axes"):
+            if trace:
+                _diag_log("transfer first glyph: discard helper layer", layer_name)
             if self._discard_generated_layer(target_package, glyph_name, layer_name):
                 removed.append(layer_name)
+            if trace:
+                _diag_log("transfer first glyph: discard helper layer completed", layer_name)
+        if trace:
+            _diag_log("transfer first glyph: discard all helper layers complete", removed)
         return removed
 
     def _replace_master_outlines(self, target_package, glyph_name,
                                  source_layer_name, title):
         """Transfer prepared StrokeLab shapes into the master and remove the temporary layer."""
+        trace = bool(self.store.display_order) and glyph_name == self.store.display_order[0]
+        if trace:
+            _diag_log("transfer first glyph: _replace_master_outlines entered", glyph_name)
+            _diag_log("transfer first glyph: before target_package.findName")
         glyph = target_package.findName(glyph_name)
+        if trace:
+            _diag_log("transfer first glyph: target_package.findName returned", bool(glyph))
         if not glyph:
             raise RuntimeError("Copied font has no glyph: " + glyph_name)
 
+        if trace:
+            _diag_log("transfer first glyph: before master glyph.findLayer", self.store.layer_name)
         master_layer = glyph.findLayer(self.store.layer_name)
+        if trace:
+            _diag_log("transfer first glyph: master glyph.findLayer returned", bool(master_layer))
         if not master_layer:
             raise RuntimeError(
                 "Copied glyph %s has no master layer %s." %
@@ -1609,17 +1652,29 @@ class StrokeLabDialog(QtGui.QDialog):
         if bool(_member_value(master_layer, "isLocked", False)):
             raise RuntimeError("Master layer is locked: " + glyph_name)
 
+        if trace:
+            _diag_log("transfer first glyph: before derived glyph.findLayer", source_layer_name)
         derived_layer = glyph.findLayer(source_layer_name)
+        if trace:
+            _diag_log("transfer first glyph: derived glyph.findLayer returned", bool(derived_layer))
         if not derived_layer:
             self._discard_all_generated_layers(target_package, glyph_name)
             return None
+        if trace:
+            _diag_log("transfer first glyph: before reading derived shapes")
         derived_shapes = list(_member_value(derived_layer, "shapes", []) or [])
+        if trace:
+            _diag_log("transfer first glyph: derived shapes read", len(derived_shapes))
         replacement_shapes = []
         for shape in derived_shapes:
             contours = list(_member_value(shape, "contours", []) or [])
             if contours:
                 replacement_shapes.append(shape)
+        if trace:
+            _diag_log("transfer first glyph: replacement shape count", len(replacement_shapes))
         if not replacement_shapes:
+            if trace:
+                _diag_log("transfer first glyph: no replacement contours; entering cleanup")
             self._discard_all_generated_layers(target_package, glyph_name)
             return None
 
@@ -1640,7 +1695,11 @@ class StrokeLabDialog(QtGui.QDialog):
         new_shapes = []
         for shape_index, source_shape in enumerate(replacement_shapes):
             try:
+                if trace:
+                    _diag_log("transfer first glyph: before cloneTopLevel", shape_index)
                 cloned_shape = source_shape.cloneTopLevel()
+                if trace:
+                    _diag_log("transfer first glyph: cloneTopLevel returned", bool(cloned_shape))
             except Exception as ex:
                 raise RuntimeError(
                     "Cannot clone shape %d from %s for %s: %s" %
@@ -1657,16 +1716,28 @@ class StrokeLabDialog(QtGui.QDialog):
         removed_shapes = []
         derived_layer_removed = False
         try:
+            if trace:
+                _diag_log("transfer first glyph: before notifyChangesApplied for outline replace")
             fl.flItems.notifyChangesApplied(title, [master_layer, glyph])
             before = True
+            if trace:
+                _diag_log("transfer first glyph: notifyChangesApplied returned")
 
             # Add and verify the replacement geometry before removing the old
             # outlines. A failed add therefore cannot leave the glyph blank.
-            for new_shape in new_shapes:
+            for new_shape_index, new_shape in enumerate(new_shapes):
+                if trace:
+                    _diag_log("transfer first glyph: before master_layer.addShape", new_shape_index)
                 master_layer.addShape(new_shape)
                 added_shapes.append(new_shape)
+                if trace:
+                    _diag_log("transfer first glyph: master_layer.addShape returned", new_shape_index)
 
+            if trace:
+                _diag_log("transfer first glyph: before master layer readback")
             readback = list(_member_value(master_layer, "shapes", []) or [])
+            if trace:
+                _diag_log("transfer first glyph: master layer readback returned", len(readback))
             contour_shape_count = sum(
                 1 for shape in readback
                 if list(_member_value(shape, "contours", []) or [])
@@ -1679,11 +1750,19 @@ class StrokeLabDialog(QtGui.QDialog):
                     (contour_shape_count, expected_before_removal, glyph_name)
                 )
 
-            for old_shape in old_outline_shapes:
+            for old_shape_index, old_shape in enumerate(old_outline_shapes):
+                if trace:
+                    _diag_log("transfer first glyph: before master_layer.removeShape", old_shape_index)
                 master_layer.removeShape(old_shape)
                 removed_shapes.append(old_shape)
+                if trace:
+                    _diag_log("transfer first glyph: master_layer.removeShape returned", old_shape_index)
 
+            if trace:
+                _diag_log("transfer first glyph: before final master layer readback")
             final_shapes = list(_member_value(master_layer, "shapes", []) or [])
+            if trace:
+                _diag_log("transfer first glyph: final master layer readback returned", len(final_shapes))
             final_contours = 0
             final_nodes = 0
             for shape in final_shapes:
@@ -1705,8 +1784,12 @@ class StrokeLabDialog(QtGui.QDialog):
 
             # The temporary StrokeLab layer has been transferred into the
             # master outline; remove it from the derived font copy.
+            if trace:
+                _diag_log("transfer first glyph: before removing derived layer", source_layer_name)
             glyph.removeLayer(derived_layer)
             derived_layer_removed = True
+            if trace:
+                _diag_log("transfer first glyph: derived layer removed")
             if glyph.findLayer(source_layer_name):
                 raise RuntimeError(
                     "Temporary layer %s could not be removed from %s." %
@@ -1928,27 +2011,41 @@ class StrokeLabDialog(QtGui.QDialog):
             _diag_log("new font: active package identity verified")
             target_package = active_package
 
+            _diag_log("new font: before initial post-activation progress update")
             self._set_batch_progress(
                 0, total,
                 "Копия создана. Перенос слоя «%s» в мастер «%s»." %
                 (source_layer_name, self.store.layer_name)
             )
+            _diag_log("new font: initial post-activation progress update returned")
 
+            _diag_log("new font: entering glyph transfer loop", "count=%d; first=%s" %
+                      (len(names), names[0] if names else "<none>"))
             for index, name in enumerate(names):
                 if self._batch_cancel_requested:
                     cancelled = True
                     break
 
+                if index == 0:
+                    _diag_log("new font: first glyph iteration entered", name)
+                    _diag_log("new font: before first glyph progress update")
                 self._set_batch_progress(
                     index, total,
                     "Новый шрифт: глиф %d / %d — %s: перенос геометрии" %
                     (index + 1, total, name)
                 )
+                if index == 0:
+                    _diag_log("new font: first glyph progress update returned")
                 try:
+                    if index == 0:
+                        _diag_log("new font: before first _replace_master_outlines call", name)
                     transferred = self._replace_master_outlines(
                         target_package, name, source_layer_name,
                         "StrokeLab: перенос контуров в новый шрифт"
                     )
+                    if index == 0:
+                        _diag_log("new font: first _replace_master_outlines returned",
+                                  "None" if transferred is None else transferred)
                     if transferred is None:
                         no_geometry += 1
                     else:
