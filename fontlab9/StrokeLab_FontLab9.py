@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.49"
+BUILD_ID = "2026-12-22.50"
 STROKELAB_PANEL_ID = 1398037570
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
@@ -6791,7 +6791,7 @@ def _clamp_to_ink(a: "Analysis", side: List[Pt], end_i: int, prev_i: int) -> Non
 
 def _build_ribbons(a: "Analysis", strokes: List["Stroke"], corners, factor: float, step: float,
                    abs_width: Optional[float] = None, fit_ink: bool = True,
-                   include_dots: bool = True) -> List[List[Pt]]:
+                   include_dots: bool = True, axis_width_profile: bool = False) -> List[List[Pt]]:
     """«Ленты» штрихов вокруг осей с толщиной factor * измеренная (или постоянной abs_width).
     Объединение лент даёт предсказанный контур. Для замкнутого штриха внешний контур идёт против
     часовой, внутренний по часовой, поэтому дыра остаётся дырой. fit_ink: торцы режутся по
@@ -6814,9 +6814,10 @@ def _build_ribbons(a: "Analysis", strokes: List["Stroke"], corners, factor: floa
         if closed and dist(pts[0], pts[-1]) < 1.0:
             pts = pts[:-1]
         n = len(pts)
-        # Для открытых штрихов вычисляем профиль один раз на всю ось.
-        # Замкнутые контуры оставляем на прежнем пути, чтобы не менять шов замыкания.
-        widths = [_width_at(s, q) for q in pts] if closed else _widths_on_axis(s, pts)
+        # Новый расчёт включается только для тонкого варианта с пропорциональной толщиной.
+        # Исходный контур и замкнутые штрихи сохраняют прежний способ интерполяции.
+        widths = (_widths_on_axis(s, pts) if axis_width_profile and not closed
+                  else [_width_at(s, q) for q in pts])
         left: List[Pt] = []
         right: List[Pt] = []
         for k, q in enumerate(pts):
@@ -6928,7 +6929,8 @@ def connect_axes(a: "Analysis", upm: int, prm: Params) -> None:
     a.cn_strokes, a.cn_corners, a.mean_w = cn.strokes, cn.corners, mean_w
     step = max(3.0, mean_w / 6.0)  # шаг по оси от толщины штриха, а не от размера em
     a.pred_orig = _build_ribbons(a, cn.strokes, cn.corners, 1.0, step)
-    a.pred_thin = _build_ribbons(a, cn.strokes, cn.corners, prm.thin_ratio, step)
+    a.pred_thin = _build_ribbons(a, cn.strokes, cn.corners, prm.thin_ratio, step,
+                               axis_width_profile=True)
     a.scores = _score(a, a.pred_orig, mean_w)
 
 
@@ -7277,7 +7279,7 @@ def glyph_contours(a: "Analysis", opts: ExportOptions, warn: Optional[List[str]]
         absw = opts.thin_abs if opts.thin_mode == "absolute" else None
         factor = opts.thin_ratio if absw is None else 1.0
         polys = _build_ribbons(a, a.cn_strokes, a.cn_corners, factor, max(2.0, mean_w / 14.0), absw,
-                               fit_ink=True, include_dots=False)
+                               fit_ink=True, include_dots=False, axis_width_profile=(absw is None))
         for d in dots:  # точка: её контур, уменьшенный вокруг центра
             if d.contour < 0:
                 continue
