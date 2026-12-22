@@ -984,6 +984,7 @@ Segment = Tuple[str, Tuple[Pt, ...]]  # ('L', (p0, p1)) или ('C', (p0, p1, p2
 
 # --- FontLab-native RawGlyph adapter ---
 
+@dataclass
 class Params:
     smooth_deg: float = 45.0  # узел с изломом не больше этого угла считается гладким
     flat_tol: float = 2.0  # кривая, отклоняющаяся от хорды не больше, считается прямой (ед. шрифта)
