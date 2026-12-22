@@ -1070,37 +1070,35 @@ class StrokeLabDialog(QtGui.QDialog):
 
                     if not paths:
                         no_geometry += 1
-                        processed += 1
-                        continue
-
-                    self.raw = raw
-                    self.analysis = result
-                    self.current_name = name
-                    self.predicted = (
-                        glyph_contours(
-                            result,
-                            ExportOptions(
-                                mode="thin",
-                                thin_ratio=self.profiles[result.glyph_class].thin_ratio,
-                                use_pathops=False
-                            )
-                        ) if mode == "axes" else paths
-                    )
-                    self.axes = glyph_centerline_paths(result)
-
-                    self._set_batch_progress(
-                        index, total,
-                        "Глиф %d / %d — %s: запись слоя" % (index + 1, total, name)
-                    )
-                    written = self._write_layer(
-                        layer_name, paths, closed, title,
-                        ask_overwrite=False, activate=False,
-                        save_profile_values=False
-                    )
-                    if written:
-                        done += 1
                     else:
-                        skipped += 1
+                        self.raw = raw
+                        self.analysis = result
+                        self.current_name = name
+                        self.predicted = (
+                            glyph_contours(
+                                result,
+                                ExportOptions(
+                                    mode="thin",
+                                    thin_ratio=self.profiles[result.glyph_class].thin_ratio,
+                                    use_pathops=False
+                                )
+                            ) if mode == "axes" else paths
+                        )
+                        self.axes = glyph_centerline_paths(result)
+
+                        self._set_batch_progress(
+                            index, total,
+                            "Глиф %d / %d — %s: запись слоя" % (index + 1, total, name)
+                        )
+                        written = self._write_layer(
+                            layer_name, paths, closed, title,
+                            ask_overwrite=False, activate=False,
+                            save_profile_values=False
+                        )
+                        if written:
+                            done += 1
+                        else:
+                            skipped += 1
                     processed += 1
 
                 except Exception as ex:
