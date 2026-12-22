@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.45"
+BUILD_ID = "2026-12-22.46"
 STROKELAB_PANEL_ID = 1398037570
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
@@ -2495,7 +2495,8 @@ def run_strokelab():
         if panel_widget is None:
             raise RuntimeError("FontLab CreatePanel() returned None.")
 
-        panel_widget.title = "StrokeLab"
+        # The panel title is supplied to CreatePanel(); this PythonQt
+        # wrapper does not expose a writable title property in every build.
         panel_widget.defaultEdge = 2
         panel_widget.minimumPanelSize = QtCore.QSize(680, 480)
 
