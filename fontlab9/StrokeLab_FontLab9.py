@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.19"
+BUILD_ID = "2026-12-22.20"
 
 # The native script intentionally has no boolean-path dependency.
 HAVE_PATHOPS = False
@@ -145,8 +145,10 @@ def _clone_font_package(source_package, purpose):
         copy_from(source_font)
         new_font.update()
         candidate = fl.flPackage(new_font)
-        candidate = validate(candidate, "fgFont().copyFrom(source_fgFont)")
-        # Restore package-level editor metadata not owned by fgFont.
+        if candidate is None:
+            raise RuntimeError("fl.flPackage(copied_fgFont) returned None")
+        # Restore package-level editor metadata before validation; some FontLab
+        # builds keep master ordering and style metadata outside fgFont.
         for field_name in (
             "name", "masters", "fontLayerOrder", "master", "defaultMaster",
             "axes", "instances", "variationPackages", "packageLib", "masterLib",
