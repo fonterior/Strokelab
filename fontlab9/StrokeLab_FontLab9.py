@@ -482,6 +482,7 @@ class StrokeLabDialog(QtGui.QDialog):
         self.predicted = []
         self.axes = []
         self.param_widgets = {}
+        self._signal_callbacks = []
         self.setWindowTitle("StrokeLab — FontLab 9")
         self.setMinimumSize(850, 760)
         self.resize(980, 900)
@@ -528,27 +529,71 @@ class StrokeLabDialog(QtGui.QDialog):
         self.info.setMaximumHeight(150)
         root.addWidget(self.info)
 
-        self._connect(self.analyze_button, "clicked()", self.analyze_current)
-        self._connect(self.thin_button, "clicked()", self.create_thin_layer)
-        self._connect(self.axes_button, "clicked()", self.create_axes_layer)
-        self._connect(self.close_button, "clicked()", self.close)
-        self.info.setPlainText(
-            "StrokeLab использует геометрию открытого шрифта FontLab.\n"
-            "Исходный мастер не изменяется. Результаты записываются в отдельные слои.\n"
-            "Составные глифы в этой первой сборке пропускаются с диагностикой."
-        )
+        button_connections = [
+            (self.analyze_button, "clicked", self.analyze_current, "Анализировать"),
+            (self.thin_button, "clicked", self.create_thin_layer, "Создать слой StrokeLab Thin"),
+            (self.axes_button, "clicked", self.create_axes_layer, "Создать слой StrokeLab Axes"),
+            (self.close_button, "clicked", self.close, "Закрыть"),
+        ]
+        connection_errors = []
+        connected_count = 0
+        for widget, signal, callback, label in button_connections:
+            ok, detail = self._connect(widget, signal, callback, label)
+            if ok:
+                connected_count += 1
+            else:
+                connection_errors.append(label + ": " + detail)
 
-    @staticmethod
-    def _connect(widget, signal, callback):
+        startup_text = (
+            "StrokeLab использует геометрию открытого шрифта FontLab.\\n"
+            "Исходный мастер не изменяется. Результаты записываются в отдельные слои.\\n"
+            "Составные глифы в этой первой сборке пропускаются с диагностикой.\\n"
+            "Подключено кнопок: %d из %d." % (connected_count, len(button_connections))
+        )
+        if connection_errors:
+            startup_text += "\\nОшибки подключения сигналов:\\n" + "\\n".join(connection_errors)
+        self.info.setPlainText(startup_text)
+
+    def _connect(self, widget, signal, callback, label):
+        """Connect a PythonQt signal and verify that a connection was made."""
+        errors = []
+        signal_name = str(signal).split("(")[0]
+
+        def guarded_slot(*args):
+            try:
+                return callback()
+            except Exception:
+                import traceback
+                self.info.setPlainText(
+                    "Ошибка обработчика «%s»:\\n%s" %
+                    (label, traceback.format_exc())
+                )
+                return None
+
+        # Prefer the bound-signal API exposed by Qt/PythonQt.
         try:
-            QtCore.QObject.connect(widget, QtCore.SIGNAL(signal), callback)
-            return
-        except Exception:
-            pass
-        try:
-            widget.connect(signal, callback)
-        except Exception:
-            pass
+            signal_object = getattr(widget, signal_name)
+            signal_object.connect(guarded_slot)
+            self._signal_callbacks.append(guarded_slot)
+            return True, "bound signal"
+        except Exception as ex:
+            errors.append("bound signal: %s" % ex)
+
+        # Fall back to Qt's string-based API. QPushButton exposes clicked(bool).
+        signatures = ["clicked(bool)", "clicked()"] if signal_name == "clicked" else [str(signal)]
+        for signature in signatures:
+            try:
+                connected = QtCore.QObject.connect(
+                    widget, QtCore.SIGNAL(signature), guarded_slot
+                )
+                if connected is not False:
+                    self._signal_callbacks.append(guarded_slot)
+                    return True, signature
+                errors.append("%s returned False" % signature)
+            except Exception as ex:
+                errors.append("%s: %s" % (signature, ex))
+
+        return False, "; ".join(errors)
 
     def _build_profile_page(self, profile_key):
         page = QtGui.QWidget()
