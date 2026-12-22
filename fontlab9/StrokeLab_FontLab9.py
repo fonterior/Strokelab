@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.9"
+BUILD_ID = "2026-12-22.10"
 
 # The native script intentionally has no boolean-path dependency.
 HAVE_PATHOPS = False
@@ -1223,6 +1223,14 @@ class StrokeLabDialog(QtGui.QDialog):
                 except Exception:
                     pass
 
+    def _discard_all_generated_layers(self, target_package, glyph_name):
+        """Remove both temporary StrokeLab output layers from one glyph in the copy."""
+        removed = []
+        for layer_name in ("StrokeLab Thin", "StrokeLab Axes"):
+            if self._discard_generated_layer(target_package, glyph_name, layer_name):
+                removed.append(layer_name)
+        return removed
+
     def _replace_master_outlines(self, target_package, glyph_name,
                                  source_layer_name, title):
         """Transfer prepared StrokeLab shapes into the master and remove the temporary layer."""
@@ -1241,6 +1249,7 @@ class StrokeLabDialog(QtGui.QDialog):
 
         derived_layer = glyph.findLayer(source_layer_name)
         if not derived_layer:
+            self._discard_all_generated_layers(target_package, glyph_name)
             return None
         derived_shapes = list(_member_value(derived_layer, "shapes", []) or [])
         replacement_shapes = []
@@ -1249,9 +1258,7 @@ class StrokeLabDialog(QtGui.QDialog):
             if contours:
                 replacement_shapes.append(shape)
         if not replacement_shapes:
-            self._discard_generated_layer(
-                target_package, glyph_name, source_layer_name
-            )
+            self._discard_all_generated_layers(target_package, glyph_name)
             return None
 
         old_outline_shapes = []
@@ -1343,6 +1350,19 @@ class StrokeLabDialog(QtGui.QDialog):
                     "Temporary layer %s could not be removed from %s." %
                     (source_layer_name, glyph_name)
                 )
+            # Remove the other StrokeLab helper layer too, if it exists.
+            other_layer_name = (
+                "StrokeLab Axes" if source_layer_name == "StrokeLab Thin"
+                else "StrokeLab Thin"
+            )
+            other_layer = glyph.findLayer(other_layer_name)
+            if other_layer:
+                glyph.removeLayer(other_layer)
+                if glyph.findLayer(other_layer_name):
+                    raise RuntimeError(
+                        "Temporary layer %s could not be removed from %s." %
+                        (other_layer_name, glyph_name)
+                    )
 
             try:
                 fl.Update(glyph)
@@ -1533,9 +1553,7 @@ class StrokeLabDialog(QtGui.QDialog):
                 except Exception as ex:
                     cleanup_note = ""
                     try:
-                        self._discard_generated_layer(
-                            target_package, name, source_layer_name
-                        )
+                        self._discard_all_generated_layers(target_package, name)
                     except Exception as cleanup_error:
                         cleanup_note = " (temporary layer cleanup failed: %s)" % cleanup_error
                     failed.append(
