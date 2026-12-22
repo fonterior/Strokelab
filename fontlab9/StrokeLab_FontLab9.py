@@ -28,7 +28,8 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.37"
+BUILD_ID = "2026-12-22.39"
+STROKELAB_PANEL_ID = 1398037570
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
 _DIAG_LOG_PATH = os.path.join(
@@ -969,14 +970,12 @@ class StrokeLabPreview(QtGui.QWidget):
         painter.end()
 
 
-class StrokeLabDialog(QtGui.QDialog):
+class StrokeLabDialog(fl.YPanelWidget):
     def __init__(self):
-        parent = None
-        try:
-            parent = fl.MainWindow()
-        except Exception:
-            pass
-        super(StrokeLabDialog, self).__init__(parent)
+        super(StrokeLabDialog, self).__init__(STROKELAB_PANEL_ID)
+        self.title = "StrokeLab"
+        self.defaultEdge = 2
+        self.minimumPanelSize = QtCore.QSize(680, 480)
         self.store = FontStore()
         self.profiles = {"straight": Params(), "curved": Params()}
         self.profiles["straight"].remove_overlaps = False
@@ -990,78 +989,117 @@ class StrokeLabDialog(QtGui.QDialog):
         self._signal_callbacks = []
         self._batch_running = False
         self._batch_cancel_requested = False
-        self.setWindowTitle("StrokeLab — FontLab 9 — build " + BUILD_ID)
-        self.setMinimumSize(850, 760)
-        self.resize(980, 900)
+        self.setMinimumSize(680, 480)
+        self.resize(1000, 780)
 
         root = QtGui.QVBoxLayout(self)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(6)
+
         font_info = QtGui.QLabel(
             "%s    |    UPM %d    |    исходный слой: %s    |    глифов: %d" %
             (self.store.title, self.store.upm, self.store.layer_name, len(self.store.display_order))
         )
         root.addWidget(font_info)
 
-        top = QtGui.QHBoxLayout()
-        top.addWidget(QtGui.QLabel("Глиф:"))
+        # The left/right split is resizable by the user. A 3:2 stretch ratio
+        # gives the glyph preview roughly 60% and the controls roughly 40%.
+        splitter = QtGui.QSplitter(QtCore.Qt.Horizontal)
+        try:
+            splitter.setChildrenCollapsible(False)
+            splitter.setHandleWidth(6)
+        except Exception:
+            pass
+        root.addWidget(splitter, 1)
+        self.main_splitter = splitter
+
+        # LEFT: glyph selector and clean original-outline preview.
+        preview_panel = QtGui.QWidget()
+        preview_layout = QtGui.QVBoxLayout(preview_panel)
+        preview_layout.setContentsMargins(2, 2, 6, 2)
+        preview_layout.setSpacing(6)
+
+        glyph_row = QtGui.QHBoxLayout()
+        glyph_row.addWidget(QtGui.QLabel("Глиф:"))
         self.glyph_combo = QtGui.QComboBox()
         self.glyph_combo.addItems(self.store.display_order)
-        top.addWidget(self.glyph_combo, 1)
+        glyph_row.addWidget(self.glyph_combo, 1)
+        preview_layout.addLayout(glyph_row)
+
         current_fg = fl.CurrentGlyph()
         current_name = str(_member_value(current_fg, "name", "") or "")
         if current_name in self.store.display_order:
             self.glyph_combo.setCurrentIndex(self.store.display_order.index(current_name))
-        root.addLayout(top)
 
-        self.preview = StrokeLabPreview(self)
-        root.addWidget(self.preview, 3)
+        self.preview = StrokeLabPreview(preview_panel)
+        self.preview.setMinimumSize(280, 240)
+        preview_layout.addWidget(self.preview, 1)
+        splitter.addWidget(preview_panel)
+
+        # RIGHT: settings, actions and diagnostics inside a scrollable column.
+        controls_scroll = QtGui.QScrollArea()
+        controls_scroll.setWidgetResizable(True)
+        controls_scroll.setMinimumWidth(270)
+        controls_panel = QtGui.QWidget()
+        controls_layout = QtGui.QVBoxLayout(controls_panel)
+        controls_layout.setContentsMargins(6, 2, 2, 2)
+        controls_layout.setSpacing(6)
 
         self.param_tabs = QtGui.QTabWidget()
         self.param_tabs.addTab(self._build_profile_page("straight"), "Прямые")
         self.param_tabs.addTab(self._build_profile_page("curved"), "Кривые")
-        root.addWidget(self.param_tabs, 4)
+        controls_layout.addWidget(self.param_tabs, 1)
 
-        action_row = QtGui.QHBoxLayout()
         self.analyze_button = QtGui.QPushButton("Анализировать")
         self.thin_button = QtGui.QPushButton("Создать слой StrokeLab Thin")
         self.axes_button = QtGui.QPushButton("Создать слой StrokeLab Axes")
         self.close_button = QtGui.QPushButton("Закрыть")
-        action_row.addWidget(self.analyze_button)
-        action_row.addWidget(self.thin_button)
-        action_row.addWidget(self.axes_button)
-        action_row.addWidget(self.close_button)
-        root.addLayout(action_row)
+        controls_layout.addWidget(self.analyze_button)
+        controls_layout.addWidget(self.thin_button)
+        controls_layout.addWidget(self.axes_button)
 
-        batch_row = QtGui.QHBoxLayout()
         self.all_thin_button = QtGui.QPushButton("Thin — весь шрифт")
         self.all_axes_button = QtGui.QPushButton("Axes — весь шрифт")
-        batch_row.addWidget(self.all_thin_button)
-        batch_row.addWidget(self.all_axes_button)
-        root.addLayout(batch_row)
+        controls_layout.addWidget(self.all_thin_button)
+        controls_layout.addWidget(self.all_axes_button)
 
-        derived_row = QtGui.QHBoxLayout()
         self.new_font_thin_button = QtGui.QPushButton("Новый шрифт — Thin")
         self.new_font_axes_button = QtGui.QPushButton("Новый шрифт — Axes")
-        derived_row.addWidget(self.new_font_thin_button)
-        derived_row.addWidget(self.new_font_axes_button)
-        root.addLayout(derived_row)
+        controls_layout.addWidget(self.new_font_thin_button)
+        controls_layout.addWidget(self.new_font_axes_button)
 
         self.batch_status = QtGui.QLabel("Пакетная обработка не запущена.")
-        root.addWidget(self.batch_status)
+        self.batch_status.setWordWrap(True)
+        controls_layout.addWidget(self.batch_status)
+
         self.batch_progress = QtGui.QProgressBar()
         self.batch_progress.setRange(0, 1)
         self.batch_progress.setValue(0)
         self.batch_progress.setTextVisible(True)
-        root.addWidget(self.batch_progress)
+        controls_layout.addWidget(self.batch_progress)
+
         self.cancel_batch_button = QtGui.QPushButton("Остановить обработку")
         self.cancel_batch_button.setEnabled(False)
-        root.addWidget(self.cancel_batch_button)
+        controls_layout.addWidget(self.cancel_batch_button)
 
         self.info = QtGui.QPlainTextEdit()
         self.info.setReadOnly(True)
-        self.info.setMaximumHeight(150)
-        root.addWidget(self.info)
+        self.info.setMinimumHeight(90)
+        self.info.setMaximumHeight(190)
+        controls_layout.addWidget(self.info)
+        controls_layout.addWidget(self.close_button)
+
+        controls_scroll.setWidget(controls_panel)
+        splitter.addWidget(controls_scroll)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        try:
+            splitter.setSizes([600, 400])
+        except Exception:
+            pass
 
         button_connections = [
+            (self.glyph_combo, "currentIndexChanged", self.preview_current_glyph, "Выбор глифа"),
             (self.analyze_button, "clicked", self.analyze_current, "Анализировать"),
             (self.thin_button, "clicked", self.create_thin_layer, "Создать слой StrokeLab Thin"),
             (self.axes_button, "clicked", self.create_axes_layer, "Создать слой StrokeLab Axes"),
@@ -1090,6 +1128,7 @@ class StrokeLabDialog(QtGui.QDialog):
         if connection_errors:
             startup_text += "\nОшибки подключения сигналов:\n" + "\n".join(connection_errors)
         self.info.setPlainText(startup_text)
+        self.preview_current_glyph()
 
     def _connect(self, widget, signal, callback, label):
         """Connect a PythonQt signal and verify that a connection was made."""
@@ -1194,6 +1233,43 @@ class StrokeLabDialog(QtGui.QDialog):
 
     def _glyph_name(self):
         return str(_member_value(self.glyph_combo, "currentText", "") or "")
+
+    def preview_current_glyph(self):
+        """Show only the original glyph outline until the user runs analysis."""
+        name = self._glyph_name()
+        if not name:
+            self.raw = None
+            self.analysis = None
+            self.current_name = ""
+            self.predicted = []
+            self.axes = []
+            self.preview.set_data(None, None, [], [])
+            return
+
+        try:
+            raw = self.store.raw(name, False)
+            self.raw = raw
+            self.analysis = None
+            self.current_name = name
+            self.predicted = []
+            self.axes = []
+            self.preview.set_data(raw, None, [], [])
+            self.info.setPlainText(
+                "%s\nИсходный контур без осей. Нажмите «Анализировать», "
+                "чтобы построить оси и предсказанный тонкий контур." %
+                self.store.describe(name)
+            )
+        except Exception as ex:
+            self.raw = None
+            self.analysis = None
+            self.current_name = name
+            self.predicted = []
+            self.axes = []
+            self.preview.set_data(None, None, [], [])
+            self.info.setPlainText(
+                "Не удалось показать глиф %s:\\n%s: %s" %
+                (name, type(ex).__name__, ex)
+            )
 
     def _analyze_glyph(self, name):
         """Analyze raw geometry, then repeat on native overlap-cleaned geometry if enabled."""
@@ -2378,19 +2454,30 @@ class StrokeLabDialog(QtGui.QDialog):
             self.info.setPlainText("Ошибка записи StrokeLab Axes:\n%s: %s" % (type(ex).__name__, ex))
 
 
-_STROKELAB_DIALOG = None
+try:
+    _STROKELAB_DIALOG
+except NameError:
+    _STROKELAB_DIALOG = None
 
 
 def run_strokelab():
     global _STROKELAB_DIALOG
     try:
+        panel_manager = fl.YPanelManager.instance()
+
+        # Reuse an already registered StrokeLab panel if the script is run again.
+        existing_panel = panel_manager.findPanelWidget(STROKELAB_PANEL_ID)
+        if existing_panel is not None:
+            try:
+                panel_manager.activatePanel(existing_panel)
+                return existing_panel
+            except Exception:
+                pass
+
         _STROKELAB_DIALOG = StrokeLabDialog()
-        _STROKELAB_DIALOG.show()
-        try:
-            _STROKELAB_DIALOG.raise_()
-            _STROKELAB_DIALOG.activateWindow()
-        except Exception:
-            pass
+        panel_manager.registerPanel(_STROKELAB_DIALOG)
+        panel_manager.openPanel(_STROKELAB_DIALOG)
+        panel_manager.activatePanel(_STROKELAB_DIALOG)
         return _STROKELAB_DIALOG
     except Exception as ex:
         try:
