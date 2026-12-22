@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.14"
+BUILD_ID = "2026-12-22.15"
 
 # The native script intentionally has no boolean-path dependency.
 HAVE_PATHOPS = False
@@ -895,6 +895,11 @@ class StrokeLabDialog(QtGui.QDialog):
             skipped_paths = 0
             input_segments = 0
             input_nodes = 0
+            # One FontLab element (flShape) can own several independent contours.
+            # Keep all generated paths for this glyph inside one element so the
+            # Elements panel does not split one glyph result into many rows.
+            native_shape = fl.flShape()
+            attached_contours = 0
             for path_index, segments in enumerate(segment_paths):
                 input_segments += len(segments or [])
                 nodes = _native_nodes_from_segments(segments, closed)
@@ -921,26 +926,28 @@ class StrokeLabDialog(QtGui.QDialog):
                         "Native contour node count mismatch: expected %d, got %d." %
                         (len(nodes), contour_nodes_count)
                     )
-                native_shape = fl.flShape()
-                native_shape.addContour(native_contour, False, True)
 
-                # Verify that the contour was attached to the shape. Fall back
-                # to the documented writable contours property if needed.
-                contour_count = int(_member_value(native_shape, "contoursCount", 0) or 0)
-                if contour_count <= 0:
-                    try:
-                        native_shape.contours = [native_contour]
-                    except Exception:
-                        pass
-                    contour_count = int(_member_value(native_shape, "contoursCount", 0) or 0)
-                if contour_count <= 0:
+                # Append each path as another contour of the same native element.
+                contours_before = int(_member_value(native_shape, "contoursCount", 0) or 0)
+                try:
+                    native_shape.addContour(native_contour, False, True)
+                except Exception as add_error:
                     raise RuntimeError(
-                        "FontLab did not attach contour %d to its shape (nodes=%d, closed=%s)." %
+                        "Cannot attach contour %d to the shared FontLab element: %s" %
+                        (path_index + 1, add_error)
+                    )
+                contours_after = int(_member_value(native_shape, "contoursCount", 0) or 0)
+                if contours_after <= contours_before:
+                    raise RuntimeError(
+                        "FontLab did not attach contour %d to the shared element "
+                        "(nodes=%d, closed=%s)." %
                         (path_index + 1, len(nodes), bool(closed))
                     )
+                attached_contours += 1
 
+            if attached_contours:
                 layer.addShape(native_shape)
-                created_shapes += 1
+                created_shapes = 1
 
             readback = list(_member_value(layer, "shapes", []) or [])
             if len(readback) != created_shapes:
@@ -984,7 +991,7 @@ class StrokeLabDialog(QtGui.QDialog):
             if report:
                 self.info.setPlainText(
                     "%s\\nГлиф: %s\\nСлой: %s (активирован)\\nПутей на входе: %d\\n"
-                    "Сегментов: %d; узлов: %d\\nФигур: %d; контуров: %d; узлов после чтения: %d\\n"
+                    "Сегментов: %d; узлов: %d\\nЭлементов: %d; контуров: %d; узлов после чтения: %d\\n"
                     "Пропущено путей: %d\\nИсходный слой «%s» не изменялся.\\n"
                     "Проверьте результат и Undo/Redo в FontLab." %
                     (title, self.current_name, layer_name, len(segment_paths), input_segments,
