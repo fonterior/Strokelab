@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.28"
+BUILD_ID = "2026-12-22.29"
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
 _DIAG_LOG_PATH = os.path.join(
@@ -1682,38 +1682,42 @@ class StrokeLabDialog(QtGui.QDialog):
                     "it was left unchanged." % (glyph_name, shape_index)
                 )
 
-        # flLayer.assignFgLayer() accepts the underlying FontGate fgLayer.
-        # Locate the source FontGate layer in the ORIGINAL font; this avoids
-        # cloning flShape objects or adding/removing shapes one by one.
-        source_editor_glyph = self.store.package.findName(glyph_name)
-        if not source_editor_glyph:
-            raise RuntimeError("Source font has no glyph: " + glyph_name)
-        source_fg_glyph = _member_value(source_editor_glyph, "fgGlyph", None)
-        if source_fg_glyph is None:
-            raise RuntimeError("Source glyph has no FontGate fgGlyph: " + glyph_name)
+        # Resolve the FontGate layer inside the TARGET COPY, not the original
+        # font. assignFgLayer receives native fgLayer objects; keeping both
+        # layers inside the same copied fgFont avoids cross-package pointers.
+        target_fg_glyph = _member_value(glyph, "fgGlyph", None)
+        if target_fg_glyph is None:
+            raise RuntimeError("Copied glyph has no FontGate fgGlyph: " + glyph_name)
 
-        source_fg_layers = list(_member_value(source_fg_glyph, "layers", []) or [])
-        source_fg_layer = None
-        for candidate_layer in source_fg_layers:
+        target_fg_layers = list(_member_value(target_fg_glyph, "layers", []) or [])
+        target_fg_layer = None
+        target_fg_master = None
+        for candidate_layer in target_fg_layers:
             layer_name = str(_member_value(candidate_layer, "name", "") or "")
             if layer_name == source_layer_name:
-                source_fg_layer = candidate_layer
-                break
+                target_fg_layer = candidate_layer
+            elif layer_name == self.store.layer_name:
+                target_fg_master = candidate_layer
 
-        if source_fg_layer is None:
+        if target_fg_layer is None:
             raise RuntimeError(
-                "FontGate layer %s was not found in source glyph %s." %
+                "FontGate layer %s was not found in the copied glyph %s." %
                 (source_layer_name, glyph_name)
             )
-
-        source_fg_contours = int(_member_value(source_fg_layer, "countContours", 0) or 0)
-        source_fg_nodes = int(_member_value(source_fg_layer, "countNodes", 0) or 0)
-        if trace:
-            _diag_log("transfer first glyph: source FontGate layer found",
-                      "contours=%d; nodes=%d" % (source_fg_contours, source_fg_nodes))
-        if source_fg_contours <= 0 or source_fg_nodes <= 0:
+        if target_fg_master is None:
             raise RuntimeError(
-                "FontGate source layer %s is empty for %s." %
+                "FontGate master layer %s was not found in the copied glyph %s." %
+                (self.store.layer_name, glyph_name)
+            )
+
+        target_fg_contours = int(_member_value(target_fg_layer, "countContours", 0) or 0)
+        target_fg_nodes = int(_member_value(target_fg_layer, "countNodes", 0) or 0)
+        if trace:
+            _diag_log("transfer first glyph: copied FontGate source layer found",
+                      "contours=%d; nodes=%d" % (target_fg_contours, target_fg_nodes))
+        if target_fg_contours <= 0 or target_fg_nodes <= 0:
+            raise RuntimeError(
+                "FontGate copied layer %s is empty for %s." %
                 (source_layer_name, glyph_name)
             )
 
@@ -1731,7 +1735,7 @@ class StrokeLabDialog(QtGui.QDialog):
             if trace:
                 _diag_log("transfer first glyph: ENTER master_layer.assignFgLayer")
             master_layer.assignFgLayer(
-                source_fg_layer, False, False, False, True, False
+                target_fg_layer, False, False, False, True, False
             )
             if trace:
                 _diag_log("transfer first glyph: assignFgLayer RETURNED")
@@ -2001,6 +2005,8 @@ class StrokeLabDialog(QtGui.QDialog):
                         changed += 1
                     processed += 1
                 except Exception as ex:
+                    _diag_log("new font: glyph transfer exception",
+                              "%s | %s: %s" % (name, type(ex).__name__, ex))
                     cleanup_note = ""
                     try:
                         self._discard_all_generated_layers(target_package, name)
