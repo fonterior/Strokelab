@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.13"
+BUILD_ID = "2026-12-22.14"
 
 # The native script intentionally has no boolean-path dependency.
 HAVE_PATHOPS = False
@@ -298,14 +298,37 @@ class FontStore:
         glyph = package.findName(name)
         if not glyph:
             raise RuntimeError("Glyph %s is missing from the private overlap copy." % name)
+
+        # "Edit > Edit Across Elements" is exposed as editorAcrossShapes in FL9.
+        # Without it Remove Overlap sees only the current element and can leave
+        # the other element rows untouched. Enable it for this private-copy
+        # operation only, then restore the user's application preference.
+        preferences = None
+        previous_across_elements = None
         try:
-            # FontLab's own action engine; layer mode 0 means the selected/current master.
+            preferences = fl.flPreferences.instance()
+            previous_across_elements = _member_value(
+                preferences, "editorAcrossShapes", None
+            )
+            if previous_across_elements is None:
+                raise RuntimeError(
+                    "FontLab does not expose editorAcrossShapes; "
+                    "cross-element overlap removal cannot be enabled."
+                )
+            preferences.editorAcrossShapes = True
+            # FontLab's action engine; layer mode 0 is the selected/current master.
             package.runActions([glyph], ['{"id":"remove_overlap"}'], 0, False)
         except Exception as ex:
             raise RuntimeError(
-                "FontLab native Remove Overlap failed for %s (master %s): %s" %
-                (name, self.layer_name, ex)
+                "FontLab native Remove Overlap across elements failed for %s "
+                "(master %s): %s" % (name, self.layer_name, ex)
             )
+        finally:
+            if preferences is not None and previous_across_elements is not None:
+                try:
+                    preferences.editorAcrossShapes = bool(previous_across_elements)
+                except Exception:
+                    pass
         return glyph
 
     def raw(self, name, remove_overlaps=False):
@@ -727,8 +750,9 @@ class StrokeLabDialog(QtGui.QDialog):
             if name == "remove_overlaps":
                 widget.setEnabled(True)
                 widget.setToolTip(
-                    "Использует штатную операцию FontLab во временной копии документа. "
-                    "Исходные контуры и слои шрифта не изменяются."
+                    "Использует Remove Overlap со включённым Edit Across Elements "
+                    "во временной копии документа. Операция обрабатывает отдельные "
+                    "контурные элементы в выбранном мастере; исходный шрифт не изменяется."
                 )
             self.param_widgets[(profile_key, name)] = widget
 
