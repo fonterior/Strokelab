@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.29"
+BUILD_ID = "2026-12-22.30"
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
 _DIAG_LOG_PATH = os.path.join(
@@ -50,6 +50,9 @@ def _diag_log(stage, detail=""):
         pass
 
 
+# Keep FontGate owners alive while their copied packages remain open in FontLab.
+_STROKELAB_RETAINED_FONT_PACKAGES = []
+
 _diag_log("script loaded", "build=%s; log=%s" % (BUILD_ID, _DIAG_LOG_PATH))
 
 # The native script intentionally has no boolean-path dependency.
@@ -64,6 +67,26 @@ def _member_value(obj, name, default=None):
         return value() if callable(value) else value
     except Exception:
         return default
+
+
+def _shape_geometry_stats(shape):
+    """Return (contours, nodes) using live FontLab flShape objects."""
+    contours = list(_member_value(shape, "contours", []) or [])
+    nodes = 0
+    for contour in contours:
+        nodes += len(list(_member_value(contour, "nodes", []) or []))
+    return len(contours), nodes
+
+
+def _layer_geometry_stats(layer):
+    """Return (shapes, contours, nodes) for a FontLab flLayer."""
+    shapes = list(_member_value(layer, "shapes", []) or []) if layer else []
+    contours = nodes = 0
+    for shape in shapes:
+        shape_contours, shape_nodes = _shape_geometry_stats(shape)
+        contours += shape_contours
+        nodes += shape_nodes
+    return len(shapes), contours, nodes
 
 
 def _clone_font_package(source_package, purpose, return_font_owner=False):
@@ -126,7 +149,8 @@ def _clone_font_package(source_package, purpose, return_font_owner=False):
                 (method_name, source_masters, candidate_masters)
             )
 
-        # Verify a representative glyph carries the complete layer list.
+        # Verify both layer structure and actual master outlines. A matching glyph-name
+        # table alone is not proof that FontGate copied the document drawing data.
         if source_names:
             sample_name = sorted(source_names)[0]
             source_glyph = source_package.findName(sample_name)
@@ -143,6 +167,43 @@ def _clone_font_package(source_package, purpose, return_font_owner=False):
                     "%s did not preserve glyph layers for %s (source=%s, copy=%s)" %
                     (method_name, sample_name, source_layers, candidate_layers)
                 )
+
+            if source_masters:
+                master_name = source_masters[0]
+                geometry_samples = []
+                if ".notdef" in source_names:
+                    geometry_samples.append(".notdef")
+                for candidate_name in sorted(source_names):
+                    if candidate_name in geometry_samples:
+                        continue
+                    source_sample = source_package.findName(candidate_name)
+                    source_master_layer = (
+                        source_sample.findLayer(master_name) if source_sample else None
+                    )
+                    source_stats = _layer_geometry_stats(source_master_layer)
+                    if source_stats[1] > 0 and len(geometry_samples) < 5:
+                        geometry_samples.append(candidate_name)
+                    if len(geometry_samples) >= 5:
+                        break
+
+                for geometry_name in geometry_samples:
+                    source_sample = source_package.findName(geometry_name)
+                    copied_sample = candidate.findName(geometry_name)
+                    source_master_layer = (
+                        source_sample.findLayer(master_name) if source_sample else None
+                    )
+                    copied_master_layer = (
+                        copied_sample.findLayer(master_name) if copied_sample else None
+                    )
+                    source_stats = _layer_geometry_stats(source_master_layer)
+                    copied_stats = _layer_geometry_stats(copied_master_layer)
+                    if source_stats != copied_stats:
+                        raise RuntimeError(
+                            "%s did not preserve master geometry for %s/%s "
+                            "(source=%s, copy=%s)" %
+                            (method_name, geometry_name, master_name,
+                             source_stats, copied_stats)
+                        )
         return candidate
 
     # Preferred: allocate a new editor package, then copy the full package data.
@@ -1628,10 +1689,10 @@ class StrokeLabDialog(QtGui.QDialog):
 
     def _replace_master_outlines(self, target_package, glyph_name,
                                  source_layer_name, title):
-        """Replace a master layer drawing from a prepared FontGate layer in one native call."""
+        """Replace master outlines with independent FontLab flShape clones."""
         trace = bool(self.store.display_order) and glyph_name == self.store.display_order[0]
         if trace:
-            _diag_log("transfer first glyph: assignFgLayer path entered", glyph_name)
+            _diag_log("transfer first glyph: flShape clone path entered", glyph_name)
 
         glyph = target_package.findName(glyph_name)
         if not glyph:
@@ -1649,79 +1710,88 @@ class StrokeLabDialog(QtGui.QDialog):
         derived_layer = glyph.findLayer(source_layer_name)
         if not derived_layer:
             if trace:
-                _diag_log("transfer first glyph: no prepared Thin layer; keep master unchanged")
+                _diag_log("transfer first glyph: no prepared layer; master kept unchanged")
             return None
 
-        # Confirm that the prepared service layer contains real contours.
         derived_shapes = list(_member_value(derived_layer, "shapes", []) or [])
-        expected_contours = 0
-        expected_nodes = 0
-        for shape in derived_shapes:
-            for contour in list(_member_value(shape, "contours", []) or []):
-                expected_contours += 1
-                expected_nodes += len(list(_member_value(contour, "nodes", []) or []))
+        replacement_sources = []
+        expected_new_contours = 0
+        expected_new_nodes = 0
+        for source_shape in derived_shapes:
+            contour_count, node_count = _shape_geometry_stats(source_shape)
+            if contour_count <= 0 or node_count <= 0:
+                continue
+            replacement_sources.append((source_shape, contour_count, node_count))
+            expected_new_contours += contour_count
+            expected_new_nodes += node_count
 
         if trace:
-            _diag_log("transfer first glyph: prepared layer geometry",
-                      "shapes=%d; contours=%d; nodes=%d" %
-                      (len(derived_shapes), expected_contours, expected_nodes))
-
-        if expected_contours <= 0 or expected_nodes <= 0:
-            if trace:
-                _diag_log("transfer first glyph: prepared layer is empty; keep master unchanged")
+            _diag_log(
+                "transfer first glyph: prepared layer geometry",
+                "shapes=%d; contours=%d; nodes=%d" %
+                (len(replacement_sources), expected_new_contours, expected_new_nodes)
+            )
+        if not replacement_sources:
             return None
 
-        # Keep the conservative protection for composite glyphs. StrokeLab
-        # does not generate replacements for component-based master outlines.
-        for shape_index, shape in enumerate(
-                list(_member_value(master_layer, "shapes", []) or [])):
+        # Keep the conservative protection for composite glyphs. We replace
+        # contour shapes only; component-based glyphs are left untouched.
+        master_shapes = list(_member_value(master_layer, "shapes", []) or [])
+        old_outline_shapes = []
+        old_outline_contours = 0
+        old_outline_nodes = 0
+        for shape_index, shape in enumerate(master_shapes):
             if (bool(_member_value(shape, "isComponent", False)) or
                     bool(_member_value(shape, "isComposite", False))):
                 raise RuntimeError(
                     "Master glyph %s contains a component/composite shape at index %d; "
                     "it was left unchanged." % (glyph_name, shape_index)
                 )
+            contour_count, node_count = _shape_geometry_stats(shape)
+            if contour_count > 0:
+                old_outline_shapes.append(shape)
+                old_outline_contours += contour_count
+                old_outline_nodes += node_count
 
-        # Resolve the FontGate layer inside the TARGET COPY, not the original
-        # font. assignFgLayer receives native fgLayer objects; keeping both
-        # layers inside the same copied fgFont avoids cross-package pointers.
-        target_fg_glyph = _member_value(glyph, "fgGlyph", None)
-        if target_fg_glyph is None:
-            raise RuntimeError("Copied glyph has no FontGate fgGlyph: " + glyph_name)
+        before_stats = _layer_geometry_stats(master_layer)
 
-        target_fg_layers = list(_member_value(target_fg_glyph, "layers", []) or [])
-        target_fg_layer = None
-        target_fg_master = None
-        for candidate_layer in target_fg_layers:
-            layer_name = str(_member_value(candidate_layer, "name", "") or "")
-            if layer_name == source_layer_name:
-                target_fg_layer = candidate_layer
-            elif layer_name == self.store.layer_name:
-                target_fg_master = candidate_layer
+        # cloneTopLevel() creates independent flShape objects. Do not use
+        # fgGlyph/fgLayer snapshots or assignFgLayer(): those paths can raise
+        # SeqBase length errors in FontLab 9.
+        new_shapes = []
+        for shape_index, (source_shape, contour_count, node_count) in enumerate(
+                replacement_sources):
+            cloned_shape = source_shape.cloneTopLevel()
+            if cloned_shape is None:
+                raise RuntimeError(
+                    "FontLab returned an empty shape clone %d for %s." %
+                    (shape_index + 1, glyph_name)
+                )
+            cloned_contours, cloned_nodes = _shape_geometry_stats(cloned_shape)
+            if cloned_contours != contour_count or cloned_nodes != node_count:
+                raise RuntimeError(
+                    "Shape clone geometry mismatch for %s shape %d: "
+                    "source=%d/%d, clone=%d/%d." %
+                    (glyph_name, shape_index + 1, contour_count, node_count,
+                     cloned_contours, cloned_nodes)
+                )
+            new_shapes.append(cloned_shape)
 
-        if target_fg_layer is None:
-            raise RuntimeError(
-                "FontGate layer %s was not found in the copied glyph %s." %
-                (source_layer_name, glyph_name)
-            )
-        if target_fg_master is None:
-            raise RuntimeError(
-                "FontGate master layer %s was not found in the copied glyph %s." %
-                (self.store.layer_name, glyph_name)
-            )
-
-        target_fg_contours = int(_member_value(target_fg_layer, "countContours", 0) or 0)
-        target_fg_nodes = int(_member_value(target_fg_layer, "countNodes", 0) or 0)
-        if trace:
-            _diag_log("transfer first glyph: copied FontGate source layer found",
-                      "contours=%d; nodes=%d" % (target_fg_contours, target_fg_nodes))
-        if target_fg_contours <= 0 or target_fg_nodes <= 0:
-            raise RuntimeError(
-                "FontGate copied layer %s is empty for %s." %
-                (source_layer_name, glyph_name)
-            )
+        # Prepare backups before touching the copied master. If removing any
+        # old shape fails, the old outline can be reconstructed from these.
+        old_shape_backups = []
+        for shape_index, old_shape in enumerate(old_outline_shapes):
+            backup = old_shape.cloneTopLevel()
+            if backup is None:
+                raise RuntimeError(
+                    "Cannot prepare rollback copy of master shape %d for %s." %
+                    (shape_index + 1, glyph_name)
+                )
+            old_shape_backups.append((old_shape, backup))
 
         before = False
+        added_shapes = []
+        removed_old_ids = set()
         try:
             if trace:
                 _diag_log("transfer first glyph: before notifyChangesApplied")
@@ -1730,15 +1800,49 @@ class StrokeLabDialog(QtGui.QDialog):
             if trace:
                 _diag_log("transfer first glyph: notifyChangesApplied returned")
 
-            # Replace only drawing shapes. Keep master metrics, anchors, guides,
-            # hints and TrueType instructions from the original master layer.
-            if trace:
-                _diag_log("transfer first glyph: ENTER master_layer.assignFgLayer")
-            master_layer.assignFgLayer(
-                target_fg_layer, False, False, False, True, False
+            # Add and verify every replacement before deleting any original.
+            for shape_index, cloned_shape in enumerate(new_shapes):
+                live_shape = master_layer.addShape(cloned_shape)
+                if live_shape is None:
+                    live_shape = cloned_shape
+                added_shapes.append(live_shape)
+                if trace and shape_index == 0:
+                    _diag_log("transfer first glyph: first cloned shape added")
+
+            after_add_stats = _layer_geometry_stats(master_layer)
+            expected_after_add = (
+                before_stats[0] + len(new_shapes),
+                before_stats[1] + expected_new_contours,
+                before_stats[2] + expected_new_nodes,
             )
+            if after_add_stats != expected_after_add:
+                raise RuntimeError(
+                    "Replacement append readback mismatch for %s: "
+                    "expected=%s, got=%s." %
+                    (glyph_name, expected_after_add, after_add_stats)
+                )
             if trace:
-                _diag_log("transfer first glyph: assignFgLayer RETURNED")
+                _diag_log("transfer first glyph: appended geometry verified",
+                          "shapes=%d; contours=%d; nodes=%d" % after_add_stats)
+
+            for old_shape in old_outline_shapes:
+                old_shape_id = _member_value(old_shape, "id", None)
+                master_layer.removeShape(old_shape)
+                if old_shape_id is not None:
+                    removed_old_ids.add(int(old_shape_id))
+
+            final_stats = _layer_geometry_stats(master_layer)
+            expected_final = (
+                before_stats[0] - len(old_outline_shapes) + len(new_shapes),
+                before_stats[1] - old_outline_contours + expected_new_contours,
+                before_stats[2] - old_outline_nodes + expected_new_nodes,
+            )
+            if final_stats != expected_final:
+                raise RuntimeError(
+                    "Master replacement readback mismatch for %s: "
+                    "expected=%s, got=%s." %
+                    (glyph_name, expected_final, final_stats)
+                )
 
             try:
                 master_layer.update()
@@ -1750,55 +1854,63 @@ class StrokeLabDialog(QtGui.QDialog):
             except Exception as ex:
                 if trace:
                     _diag_log("transfer first glyph: glyph.update failed", ex)
-
-            # Read back the master layer to ensure the old bold drawing was
-            # replaced by the prepared thin drawing rather than appended.
-            final_shapes = list(_member_value(master_layer, "shapes", []) or [])
-            final_contours = 0
-            final_nodes = 0
-            for shape in final_shapes:
-                contours = list(_member_value(shape, "contours", []) or [])
-                final_contours += len(contours)
-                for contour in contours:
-                    final_nodes += len(list(_member_value(contour, "nodes", []) or []))
-
-            if trace:
-                _diag_log("transfer first glyph: master readback after assignFgLayer",
-                          "shapes=%d; contours=%d; nodes=%d" %
-                          (len(final_shapes), final_contours, final_nodes))
-
-            if final_contours != expected_contours or final_nodes != expected_nodes:
-                raise RuntimeError(
-                    "Layer replacement readback mismatch for %s: source has %d contours/%d nodes, "
-                    "master has %d contours/%d nodes." %
-                    (glyph_name, expected_contours, expected_nodes, final_contours, final_nodes)
-                )
-
-            # Keep the StrokeLab service layers in the copied document as
-            # source/reference layers. Non-master service layers are not
-            # included in normal font export, and avoiding layer deletion here
-            # reduces the number of native mutations during the transfer.
-            if trace:
-                _diag_log("transfer first glyph: keeping helper service layers",
-                          "Thin and Axes layers remain in the copied document")
             try:
                 fl.Update(glyph)
             except Exception as ex:
                 if trace:
                     _diag_log("transfer first glyph: fl.Update failed", ex)
 
+            if trace:
+                _diag_log("transfer first glyph: final master geometry verified",
+                          "shapes=%d; contours=%d; nodes=%d" % final_stats)
+                _diag_log("transfer first glyph: keeping helper service layers",
+                          "Thin and Axes layers remain in the copied document")
+
             return {
-                "shapes": len(final_shapes),
-                "old_shapes_removed": "replaced by assignFgLayer",
-                "contours": final_contours,
-                "nodes": final_nodes,
+                "shapes": len(new_shapes),
+                "old_shapes_removed": len(old_outline_shapes),
+                "contours": final_stats[1],
+                "nodes": final_stats[2],
             }
+
+        except Exception:
+            # Best-effort rollback: remove added clones and restore any old
+            # outline that was already removed. Helper layers are never deleted.
+            try:
+                current_shapes = list(_member_value(master_layer, "shapes", []) or [])
+                current_ids = set(
+                    int(_member_value(shape, "id", -1))
+                    for shape in current_shapes
+                    if _member_value(shape, "id", None) is not None
+                )
+            except Exception:
+                current_ids = set()
+
+            for added_shape in reversed(added_shapes):
+                try:
+                    added_id = _member_value(added_shape, "id", None)
+                    if added_id is None or int(added_id) in current_ids:
+                        master_layer.removeShape(added_shape)
+                except Exception as rollback_error:
+                    _diag_log("transfer rollback: cannot remove replacement shape",
+                              "%s | %s" % (glyph_name, rollback_error))
+
+            for original_shape, backup_shape in old_shape_backups:
+                try:
+                    original_id = _member_value(original_shape, "id", None)
+                    if original_id is not None and int(original_id) in removed_old_ids:
+                        master_layer.addShape(backup_shape)
+                except Exception as rollback_error:
+                    _diag_log("transfer rollback: cannot restore original outline",
+                              "%s | %s" % (glyph_name, rollback_error))
+            raise
         finally:
             if before:
                 try:
                     fl.flItems.notifyChangesApplied(title, [master_layer, glyph])
                 except Exception:
                     pass
+
     def _create_independent_font(self, mode):
         """Clone the complete FontLab package and transfer a prepared StrokeLab layer."""
         if self._batch_running:
@@ -1963,6 +2075,9 @@ class StrokeLabDialog(QtGui.QDialog):
             # traversal of the 876-glyph FontGate table.
             _diag_log("new font: active package identity verified")
             target_package = active_package
+            _STROKELAB_RETAINED_FONT_PACKAGES.append((target_package, target_font_owner))
+            _diag_log("new font: retained package and FontGate owner",
+                      "retained=%d" % len(_STROKELAB_RETAINED_FONT_PACKAGES))
 
             _diag_log("new font: before initial post-activation progress update")
             self._set_batch_progress(
@@ -2007,14 +2122,12 @@ class StrokeLabDialog(QtGui.QDialog):
                 except Exception as ex:
                     _diag_log("new font: glyph transfer exception",
                               "%s | %s: %s" % (name, type(ex).__name__, ex))
-                    cleanup_note = ""
-                    try:
-                        self._discard_all_generated_layers(target_package, name)
-                    except Exception as cleanup_error:
-                        cleanup_note = " (temporary layer cleanup failed: %s)" % cleanup_error
+                    # Preserve the prepared service layers on failure. They
+                    # are the recovery source if a glyph transfer is rejected.
+                    _diag_log("new font: helper layers preserved after transfer failure",
+                              name)
                     failed.append(
-                        "%s: %s: %s%s" %
-                        (name, type(ex).__name__, ex, cleanup_note)
+                        "%s: %s: %s" % (name, type(ex).__name__, ex)
                     )
                     processed += 1
                     skipped += 1
@@ -2086,6 +2199,17 @@ class StrokeLabDialog(QtGui.QDialog):
                 "ОСТАНОВЛЕНО — новый документ открыт; обработано %d / %d." %
                 (processed, total)
             )
+        elif failed:
+            summary.extend([
+                "",
+                "ЧАСТИЧНО — копия открыта, но часть контуров не перенесена.",
+                "Слои StrokeLab Thin/Axes сохранены в копии для восстановления.",
+                "Не считайте результат готовым шрифтом до проверки списка ошибок."
+            ])
+            self._set_batch_progress(
+                total, total,
+                "КОПИЯ ОТКРЫТА С ОШИБКАМИ — перенесено %d из %d." % (changed, total)
+            )
         else:
             summary.extend([
                 "",
@@ -2100,14 +2224,23 @@ class StrokeLabDialog(QtGui.QDialog):
         self.info.setPlainText("\n".join(summary))
 
         try:
+            if cancelled or failed:
+                message_heading = "Обработка остановлена.\n" if cancelled else "Копия создана с ошибками.\n"
+                message_tail = (
+                    "Новый документ содержит частичный результат. "
+                    "Слои StrokeLab сохранены для восстановления."
+                )
+            else:
+                message_heading = "Новый шрифт создан.\n"
+                message_tail = (
+                    "Новый документ активен. Сохраните его через Save Font As (Ctrl+Shift+S) "
+                    "в формате VFC или VFJ. Не нажимайте обычный Ctrl+S до первого Save As."
+                )
             message = (
-                ("Обработка остановлена.\n" if cancelled else "Новый шрифт создан.\n") +
+                message_heading +
                 "Контуры перенесены у %d из %d глифов.\n" % (changed, total) +
                 "Ошибок/пропусков: %d.\n\n" % skipped +
-                ("Новый документ открыт частично; сохраните только если нужен частичный результат."
-                 if cancelled else
-                 "Новый документ активен. Сохраните его через Save Font As (Ctrl+Shift+S) "
-                 "в формате VFC или VFJ. Не нажимайте обычный Ctrl+S до первого Save As.")
+                message_tail
             )
             QtGui.QMessageBox.information(self, title, message)
         except Exception:
