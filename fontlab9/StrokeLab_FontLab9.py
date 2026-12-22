@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.52"
+BUILD_ID = "2026-12-22.53"
 STROKELAB_PANEL_ID = 1398037570
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
@@ -195,48 +195,43 @@ def _package_id(package):
 
 
 def _clone_font_package(source_package, purpose, return_font_owner=False):
-    """Create an independent FontLab package using explicit copy APIs.
+    """Create a validated independent copy through FontLab's flPackage copy constructor.
 
-    In some FontLab 9 builds, the generic flObject.clone()/cloneObject()
-    bindings return None even for valid objects. Use package.assignData()
-    first, then fgFont.copyFrom() as a fallback.
+    The previous fgFont.copyFrom fallback could crash FontLab during validation.
+    Failure is now reported without entering that unsafe low-level path.
     """
     _diag_log("clone: begin", purpose)
-    errors = []
     source_id = _member_value(source_package, "id", None)
-    _diag_log("clone: source package id read", source_id)
     source_font = _member_value(source_package, "fgPackage", None)
-    _diag_log("clone: source fgPackage obtained", type(source_font).__name__ if source_font is not None else "None")
     if source_font is None:
         raise RuntimeError("Source FontLab package has no fgPackage.")
-
-    try:
-        _diag_log("clone: reading source glyph names")
-        source_names = set(str(name) for name in list(source_font.keys()))
-        _diag_log("clone: source glyph names read", len(source_names))
-    except Exception as ex:
-        raise RuntimeError("Cannot read source glyph names before copy: %s" % ex)
-
+    source_names = set(str(name) for name in list(source_font.keys()))
     source_masters = [str(v) for v in
                       list(_member_value(source_package, "masters", []) or [])]
     if not source_masters:
         source_masters = [str(v) for v in
                           list(_member_value(source_package, "fontLayerOrder", []) or [])]
+    _diag_log("clone: source snapshot",
+              "id=%s; glyphs=%d; masters=%s" %
+              (source_id, len(source_names), source_masters))
 
     def validate(candidate, method_name):
         if candidate is None:
             raise RuntimeError("%s produced None" % method_name)
-
         candidate_id = _member_value(candidate, "id", None)
+        _diag_log("clone validate: candidate id",
+                  "source=%s; copy=%s" % (source_id, candidate_id))
         if source_id not in (None, 0, "") and candidate_id not in (None, 0, ""):
             if int(source_id) == int(candidate_id):
                 raise RuntimeError("%s returned the source package, not a copy" % method_name)
 
         candidate_font = _member_value(candidate, "fgPackage", None)
+        _diag_log("clone validate: fgPackage",
+                  type(candidate_font).__name__ if candidate_font is not None else "None")
         if candidate_font is None:
             raise RuntimeError("%s produced a package without fgPackage" % method_name)
-
         candidate_names = set(str(name) for name in list(candidate_font.keys()))
+        _diag_log("clone validate: glyph count", len(candidate_names))
         if candidate_names != source_names:
             raise RuntimeError(
                 "%s produced an incomplete glyph set (source %d, copy %d)" %
@@ -248,16 +243,16 @@ def _clone_font_package(source_package, purpose, return_font_owner=False):
         if not candidate_masters:
             candidate_masters = [str(v) for v in
                                  list(_member_value(candidate, "fontLayerOrder", []) or [])]
+        _diag_log("clone validate: masters", candidate_masters)
         if source_masters and candidate_masters != source_masters:
             raise RuntimeError(
                 "%s did not preserve masters/order (source=%s, copy=%s)" %
                 (method_name, source_masters, candidate_masters)
             )
 
-        # Verify both layer structure and actual master outlines. A matching glyph-name
-        # table alone is not proof that FontGate copied the document drawing data.
         if source_names:
             sample_name = sorted(source_names)[0]
+            _diag_log("clone validate: sample glyph", sample_name)
             source_glyph = source_package.findName(sample_name)
             candidate_glyph = candidate.findName(sample_name)
             if source_glyph is None or candidate_glyph is None:
@@ -267,6 +262,8 @@ def _clone_font_package(source_package, purpose, return_font_owner=False):
                              list(_member_value(source_glyph, "layers", []) or [])]
             candidate_layers = [str(_member_value(layer, "name", "")) for layer in
                                 list(_member_value(candidate_glyph, "layers", []) or [])]
+            _diag_log("clone validate: sample layers",
+                      "source=%s; copy=%s" % (source_layers, candidate_layers))
             if source_layers and candidate_layers != source_layers:
                 raise RuntimeError(
                     "%s did not preserve glyph layers for %s (source=%s, copy=%s)" %
@@ -282,26 +279,23 @@ def _clone_font_package(source_package, purpose, return_font_owner=False):
                     if candidate_name in geometry_samples:
                         continue
                     source_sample = source_package.findName(candidate_name)
-                    source_master_layer = (
-                        source_sample.findLayer(master_name) if source_sample else None
-                    )
-                    source_stats = _layer_geometry_stats(source_master_layer)
+                    source_layer = source_sample.findLayer(master_name) if source_sample else None
+                    source_stats = _layer_geometry_stats(source_layer)
                     if source_stats[1] > 0 and len(geometry_samples) < 5:
                         geometry_samples.append(candidate_name)
                     if len(geometry_samples) >= 5:
                         break
-
+                _diag_log("clone validate: geometry samples", geometry_samples)
                 for geometry_name in geometry_samples:
                     source_sample = source_package.findName(geometry_name)
                     copied_sample = candidate.findName(geometry_name)
-                    source_master_layer = (
-                        source_sample.findLayer(master_name) if source_sample else None
-                    )
-                    copied_master_layer = (
-                        copied_sample.findLayer(master_name) if copied_sample else None
-                    )
-                    source_stats = _layer_geometry_stats(source_master_layer)
-                    copied_stats = _layer_geometry_stats(copied_master_layer)
+                    source_layer = source_sample.findLayer(master_name) if source_sample else None
+                    copied_layer = copied_sample.findLayer(master_name) if copied_sample else None
+                    source_stats = _layer_geometry_stats(source_layer)
+                    copied_stats = _layer_geometry_stats(copied_layer)
+                    _diag_log("clone validate: sample geometry",
+                              "%s/%s source=%s copy=%s" %
+                              (geometry_name, master_name, source_stats, copied_stats))
                     if source_stats != copied_stats:
                         raise RuntimeError(
                             "%s did not preserve master geometry for %s/%s "
@@ -311,161 +305,29 @@ def _clone_font_package(source_package, purpose, return_font_owner=False):
                         )
         return candidate
 
-    # Preferred: allocate a new editor package, then copy the full package data.
     try:
-        _diag_log("assignData: before fl.flPackage()")
-        new_package = fl.flPackage()
-        _diag_log("assignData: fl.flPackage() returned", type(new_package).__name__ if new_package is not None else "None")
-        if new_package is None:
-            raise RuntimeError("fl.flPackage() returned None")
-        assign_data = getattr(new_package, "assignData", None)
-        if not callable(assign_data):
-            raise RuntimeError("flPackage.assignData is not available")
-        _diag_log("assignData: entering native assignData")
-        assign_data(source_package)
-        _diag_log("assignData: native assignData returned")
-        _diag_log("assignData: before package.update()")
-        new_package.update()
-        _diag_log("assignData: package.update returned")
-        candidate = validate(new_package, "flPackage().assignData(source_package)")
-        _diag_log("assignData: candidate validated")
+        _diag_log("clone: before fl.flPackage(source_package)")
+        candidate = fl.flPackage(source_package)
+        _diag_log("clone: copy constructor returned",
+                  type(candidate).__name__ if candidate is not None else "None")
+        candidate = validate(candidate, "fl.flPackage(source_package)")
+        _diag_log("clone: copy constructor validated")
         if return_font_owner:
-            # Keep the underlying FontGate font wrapper alive in the caller.
             owner = _member_value(candidate, "fgPackage", None)
-            _diag_log("assignData: retaining FontGate owner",
-                      type(owner).__name__ if owner is not None else "None")
+            if owner is None:
+                raise RuntimeError("Validated copy has no retained FontGate owner.")
             return candidate, owner
         return candidate
     except Exception as ex:
-        _diag_log("assignData: failed", "%s: %s" % (type(ex).__name__, ex))
-        errors.append("flPackage().assignData: %s: %s" %
-                      (type(ex).__name__, ex))
-
-    # Fallback: construct a fresh FontGate font using the exact runtime
-    # class of CurrentFont(). The fgFont type is not exported as fl.fgFont
-    # in every FontLab 9 PythonQt build.
-    try:
-        _diag_log("copyFrom fallback: resolving runtime FontGate type")
-        font_type = type(source_font)
-        _diag_log("copyFrom fallback: runtime type", getattr(font_type, "__name__", repr(font_type)))
-        _diag_log("copyFrom fallback: constructing new empty font")
-        new_font = font_type()
-        _diag_log("copyFrom fallback: empty font constructed", type(new_font).__name__ if new_font is not None else "None")
-        if new_font is None:
-            raise RuntimeError("%s() returned None" % getattr(font_type, "__name__", "fgFont"))
-
-        copy_from = getattr(new_font, "copyFrom", None)
-        if not callable(copy_from):
-            raise RuntimeError(
-                "Runtime FontGate font class %s has no copyFrom(source_font)" %
-                getattr(font_type, "__name__", repr(font_type))
-            )
-
-        _diag_log("copyFrom fallback: ENTER copyFrom(source_font)")
-        copy_from(source_font)
-        _diag_log("copyFrom fallback: copyFrom RETURNED")
-        try:
-            _diag_log("copyFrom fallback: before new_font.update()")
-            new_font.update()
-            _diag_log("copyFrom fallback: new_font.update returned")
-        except Exception:
-            pass
-
-        _diag_log("copyFrom fallback: before fl.flPackage(new_font)")
-        candidate = fl.flPackage(new_font)
-        _diag_log("copyFrom fallback: package wrapper created", type(candidate).__name__ if candidate is not None else "None")
-        if candidate is None:
-            raise RuntimeError("fl.flPackage(copied FontGate font) returned None")
-
-        # Restore package-level editor metadata not owned by fgFont.
-        for field_name in (
-            "name", "fontLayerOrder", "axes", "instances", "variationPackages",
-            "packageLib", "masterLib", "ascender_value", "descender_value",
-            "xHeight_value", "capsHeight_value", "italicAngle_value",
-            "underlinePosition_value", "underlineThickness_value",
-            "versionMajor", "versionMinor", "weight", "width", "psn", "sgn",
-            "tfn", "ffn", "tsn"
-        ):
-            try:
-                value = _member_value(source_package, field_name, None)
-                if value is not None:
-                    setattr(candidate, field_name, value)
-            except Exception:
-                pass
-
-        try:
-            source_master = str(_member_value(source_package, "master", "") or
-                                _member_value(source_package, "defaultMaster", "") or "")
-            if source_master:
-                candidate.setMaster(source_master)
-        except Exception:
-            pass
-
-        try:
-            candidate.update()
-        except Exception:
-            pass
-
-        # Restore master names through the FontLab package API: fgFont.copyFrom
-        # can leave the new wrapper with its default master name, usually Regular.
-        candidate_masters = [str(v) for v in
-                             list(_member_value(candidate, "masters", []) or [])]
-        if not candidate_masters:
-            candidate_masters = [str(v) for v in
-                                 list(_member_value(candidate, "fontLayerOrder", []) or [])]
-
-        _diag_log("copyFrom fallback: before master-name reconciliation",
-                  "source=%s; copy=%s" % (source_masters, candidate_masters))
-
-        if source_masters and len(candidate_masters) == len(source_masters):
-            for copied_name, source_name in zip(candidate_masters, source_masters):
-                if copied_name != source_name:
-                    rename_master = getattr(candidate, "renameMaster", None)
-                    if not callable(rename_master):
-                        raise RuntimeError(
-                            "FontLab cannot rename copied master %s to %s: "
-                            "renameMaster is unavailable." % (copied_name, source_name)
-                        )
-                    _diag_log("copyFrom fallback: renaming master",
-                              "%s -> %s" % (copied_name, source_name))
-                    rename_result = rename_master(copied_name, source_name)
-                    _diag_log("copyFrom fallback: renameMaster returned", rename_result)
-            try:
-                candidate.setMaster(source_masters[0])
-            except Exception as ex:
-                _diag_log("copyFrom fallback: setMaster after rename failed", ex)
-            candidate.update()
-            candidate_masters = [str(v) for v in
-                                 list(_member_value(candidate, "masters", []) or [])]
-            if not candidate_masters:
-                candidate_masters = [str(v) for v in
-                                     list(_member_value(candidate, "fontLayerOrder", []) or [])]
-            _diag_log("copyFrom fallback: masters after rename", candidate_masters)
-        elif source_masters:
-            _diag_log("copyFrom fallback: cannot map masters due to count mismatch",
-                      "source=%s; copy=%s" % (source_masters, candidate_masters))
-
-        candidate = validate(
-            candidate,
-            "type(source_fgFont)().copyFrom(source_fgFont), package metadata"
+        _diag_log("clone: safe copy constructor failed",
+                  "%s: %s" % (type(ex).__name__, ex))
+        raise RuntimeError(
+            "FontLab could not create a safe private copy for %s using "
+            "flPackage(source_package): %s: %s. The unsafe fgFont.copyFrom fallback "
+            "was not attempted." % (purpose, type(ex).__name__, ex)
         )
-        if return_font_owner:
-            # flPackage(fgFont) does not reliably keep the PythonQt fgFont
-            # wrapper alive after this helper returns. Retain the exact object
-            # passed to flPackage() for as long as the cloned package is used.
-            _diag_log("copyFrom fallback: returning package with retained fgFont owner",
-                      type(new_font).__name__)
-            return candidate, new_font
-        return candidate
-    except Exception as ex:
-        _diag_log("copyFrom fallback: failed", "%s: %s" % (type(ex).__name__, ex))
-        errors.append("runtime fgFont type + copyFrom: %s: %s" %
-                      (type(ex).__name__, ex))
 
-    raise RuntimeError(
-        "FontLab could not create a valid independent copy for %s. Attempts: %s" %
-        (purpose, "; ".join(errors))
-    )
+
 
 def _qt_transform_point(point, transform):
     """Map contour-local coordinates through a Qt-like affine transform."""
@@ -645,8 +507,9 @@ class FontStore:
         self.cp_of = {}
         self._cache = {}
         # Lazily-created private copy used only for FontLab's native Remove Overlap action.
-        # Keeping it separate guarantees that overlap removal never edits the open source font.
+        # Keep both wrappers alive; some FontLab bindings require the FontGate owner.
         self._overlap_package = None
+        self._overlap_font_owner = None
 
         try:
             current_fg = fl.CurrentGlyph()
@@ -696,25 +559,36 @@ class FontStore:
         """Return the glyph from a private package clone after native Remove Overlap."""
         if self._overlap_package is None:
             try:
-                self._overlap_package = _clone_font_package(
-                    self.package, "Remove Overlap"
+                _diag_log("overlap: creating private package copy", name)
+                self._overlap_package, self._overlap_font_owner = _clone_font_package(
+                    self.package, "Remove Overlap", return_font_owner=True
                 )
+                _diag_log("overlap: private package copy ready",
+                          "package_id=%s; owner=%s" %
+                          (_member_value(self._overlap_package, "id", None),
+                           type(self._overlap_font_owner).__name__))
             except Exception:
                 self._overlap_package = None
+                self._overlap_font_owner = None
                 raise
 
         package = self._overlap_package
+        _diag_log("overlap: selecting master", self.layer_name)
         try:
             package.setMaster(self.layer_name)
+            _diag_log("overlap: master selected", self.layer_name)
         except Exception as ex:
             raise RuntimeError(
                 "FontLab cannot select master %s in the private copy: %s" %
                 (self.layer_name, ex)
             )
 
+        _diag_log("overlap: locating glyph in private copy", name)
         glyph = package.findName(name)
         if not glyph:
             raise RuntimeError("Glyph %s is missing from the private overlap copy." % name)
+        _diag_log("overlap: glyph found in private copy",
+                  "name=%s; id=%s" % (name, _member_value(glyph, "id", None)))
 
         # "Edit > Edit Across Elements" is exposed as editorAcrossShapes in FL9.
         # Without it Remove Overlap sees only the current element and can leave
@@ -733,8 +607,10 @@ class FontStore:
                     "cross-element overlap removal cannot be enabled."
                 )
             preferences.editorAcrossShapes = True
+            _diag_log("overlap: before native remove_overlap action", name)
             # FontLab's action engine; layer mode 0 is the selected/current master.
             package.runActions([glyph], ['{"id":"remove_overlap"}'], 0, False)
+            _diag_log("overlap: native remove_overlap action completed", name)
         except Exception as ex:
             raise RuntimeError(
                 "FontLab native Remove Overlap across elements failed for %s "
