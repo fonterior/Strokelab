@@ -20,13 +20,15 @@ from __future__ import annotations
 
 import math
 import os
+import gc
+import time
 from dataclasses import dataclass, field, fields
 from typing import Dict, List, Optional, Tuple
 
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.5"
+BUILD_ID = "2026-12-22.6"
 
 # The native script intentionally has no boolean-path dependency.
 HAVE_PATHOPS = False
@@ -504,6 +506,8 @@ class StrokeLabDialog(QtGui.QDialog):
         self.axes = []
         self.param_widgets = {}
         self._signal_callbacks = []
+        self._batch_running = False
+        self._batch_cancel_requested = False
         self.setWindowTitle("StrokeLab — FontLab 9 — build " + BUILD_ID)
         self.setMinimumSize(850, 760)
         self.resize(980, 900)
@@ -552,6 +556,17 @@ class StrokeLabDialog(QtGui.QDialog):
         batch_row.addWidget(self.all_axes_button)
         root.addLayout(batch_row)
 
+        self.batch_status = QtGui.QLabel("Пакетная обработка не запущена.")
+        root.addWidget(self.batch_status)
+        self.batch_progress = QtGui.QProgressBar()
+        self.batch_progress.setRange(0, 1)
+        self.batch_progress.setValue(0)
+        self.batch_progress.setTextVisible(True)
+        root.addWidget(self.batch_progress)
+        self.cancel_batch_button = QtGui.QPushButton("Остановить обработку")
+        self.cancel_batch_button.setEnabled(False)
+        root.addWidget(self.cancel_batch_button)
+
         self.info = QtGui.QPlainTextEdit()
         self.info.setReadOnly(True)
         self.info.setMaximumHeight(150)
@@ -563,6 +578,7 @@ class StrokeLabDialog(QtGui.QDialog):
             (self.axes_button, "clicked", self.create_axes_layer, "Создать слой StrokeLab Axes"),
             (self.all_thin_button, "clicked", self.create_all_thin_layers, "Thin — весь шрифт"),
             (self.all_axes_button, "clicked", self.create_all_axes_layers, "Axes — весь шрифт"),
+            (self.cancel_batch_button, "clicked", self.request_batch_cancel, "Остановить обработку"),
             (self.close_button, "clicked", self.close, "Закрыть"),
         ]
         connection_errors = []
@@ -749,11 +765,12 @@ class StrokeLabDialog(QtGui.QDialog):
             self.info.setPlainText("Не удалось показать подтверждение перезаписи; слой не изменён.")
             return False
 
-    def _write_layer(self, layer_name, segment_paths, closed, title, ask_overwrite=True, activate=True):
+    def _write_layer(self, layer_name, segment_paths, closed, title, ask_overwrite=True, activate=True, save_profile_values=True):
         if not self.analysis or not self.current_name:
             if not self.analyze_current():
                 return
-        self._save_profile_values()
+        if save_profile_values:
+            self._save_profile_values()
         package = self.store.package
         glyph = package.findName(self.current_name)
         if not glyph:
@@ -934,6 +951,47 @@ class StrokeLabDialog(QtGui.QDialog):
             except Exception:
                 pass
 
+    def _set_batch_controls(self, running):
+        controls = [
+            self.glyph_combo, self.param_tabs,
+            self.analyze_button, self.thin_button, self.axes_button,
+            self.all_thin_button, self.all_axes_button
+        ]
+        for widget in controls:
+            try:
+                widget.setEnabled(not running)
+            except Exception:
+                pass
+        try:
+            self.close_button.setEnabled(not running)
+            self.cancel_batch_button.setEnabled(running)
+        except Exception:
+            pass
+        self._batch_running = bool(running)
+
+    def _set_batch_progress(self, value, total, status):
+        try:
+            self.batch_progress.setRange(0, max(1, int(total)))
+            self.batch_progress.setValue(max(0, min(int(value), max(1, int(total)))))
+        except Exception:
+            pass
+        try:
+            self.batch_status.setText(str(status))
+        except Exception:
+            pass
+        self._process_events()
+
+    def request_batch_cancel(self):
+        if not self._batch_running:
+            return
+        self._batch_cancel_requested = True
+        try:
+            self.batch_status.setText(
+                "Остановка запрошена. Текущий глиф будет завершён, затем обработка остановится."
+            )
+        except Exception:
+            pass
+
     def _create_layers_for_all_glyphs(self, mode):
         """Generate Thin or Axes layers for every supported glyph in the selected master."""
         self._save_profile_values()
@@ -952,9 +1010,9 @@ class StrokeLabDialog(QtGui.QDialog):
             return
         if not self._confirm_batch_overwrite(layer_name):
             self.info.setPlainText("Пакетная обработка отменена; существующие слои не изменены.")
+            self.batch_status.setText("Отменено до начала обработки.")
             return
 
-        # Preserve the current single-glyph preview while the batch runs.
         old_state = (
             self.raw, self.analysis, self.current_name,
             list(self.predicted), list(self.axes)
@@ -963,67 +1021,140 @@ class StrokeLabDialog(QtGui.QDialog):
         no_geometry = 0
         skipped = 0
         failed = []
+        processed = 0
         total = len(names)
+        started = time.perf_counter()
+        cancelled = False
 
-        for index, name in enumerate(names):
-            self.info.setPlainText(
-                "%s\nОбработка всего шрифта: %d / %d\nТекущий глиф: %s" %
-                (title, index + 1, total, name)
-            )
-            self._process_events()
-            try:
-                raw = self.store.raw(name, False)
-                result = analyze(raw, self.store.upm, self.profiles)
-                if mode == "thin":
-                    prm = self.profiles[result.glyph_class]
-                    paths = glyph_contours(
-                        result,
-                        ExportOptions(mode="thin", thin_ratio=prm.thin_ratio,
-                                      use_pathops=False)
-                    )
-                else:
-                    paths = glyph_centerline_paths(result)
+        self._batch_cancel_requested = False
+        self._set_batch_controls(True)
+        self._set_batch_progress(
+            0, total, "Подготовка: 0 / %d глифов" % total
+        )
+        self.info.setPlainText(
+            "%s\\nИсходный мастер: %s\\nОбработка запущена." %
+            (title, self.store.layer_name)
+        )
 
-                if not paths:
-                    no_geometry += 1
-                    continue
+        try:
+            for index, name in enumerate(names):
+                if self._batch_cancel_requested:
+                    cancelled = True
+                    break
 
-                self.raw = raw
-                self.analysis = result
-                self.current_name = name
-                self.predicted = glyph_contours(
-                    result,
-                    ExportOptions(mode="thin",
-                                  thin_ratio=self.profiles[result.glyph_class].thin_ratio,
-                                  use_pathops=False)
-                ) if mode == "axes" else paths
-                self.axes = glyph_centerline_paths(result)
-
-                written = self._write_layer(
-                    layer_name, paths, closed, title,
-                    ask_overwrite=False, activate=False
+                self._set_batch_progress(
+                    index, total,
+                    "Глиф %d / %d — %s: анализ" % (index + 1, total, name)
                 )
-                if written:
-                    done += 1
-                else:
-                    skipped += 1
-            except Exception as ex:
-                failed.append("%s: %s: %s" % (name, type(ex).__name__, ex))
-            if (index + 1) % 5 == 0 or index + 1 == total:
-                self._process_events()
+                raw = None
+                result = None
+                paths = None
+                try:
+                    raw = self.store.raw(name, False)
+                    result = analyze(raw, self.store.upm, self.profiles)
 
-        self.raw, self.analysis, self.current_name = old_state[0], old_state[1], old_state[2]
-        self.predicted, self.axes = old_state[3], old_state[4]
-        self.preview.set_data(self.raw, self.analysis, self.predicted, self.axes)
+                    self._set_batch_progress(
+                        index, total,
+                        "Глиф %d / %d — %s: построение геометрии" %
+                        (index + 1, total, name)
+                    )
+                    if mode == "thin":
+                        prm = self.profiles[result.glyph_class]
+                        paths = glyph_contours(
+                            result,
+                            ExportOptions(mode="thin", thin_ratio=prm.thin_ratio,
+                                          use_pathops=False)
+                        )
+                    else:
+                        paths = glyph_centerline_paths(result)
 
+                    if not paths:
+                        no_geometry += 1
+                        processed += 1
+                        continue
+
+                    self.raw = raw
+                    self.analysis = result
+                    self.current_name = name
+                    self.predicted = (
+                        glyph_contours(
+                            result,
+                            ExportOptions(
+                                mode="thin",
+                                thin_ratio=self.profiles[result.glyph_class].thin_ratio,
+                                use_pathops=False
+                            )
+                        ) if mode == "axes" else paths
+                    )
+                    self.axes = glyph_centerline_paths(result)
+
+                    self._set_batch_progress(
+                        index, total,
+                        "Глиф %d / %d — %s: запись слоя" % (index + 1, total, name)
+                    )
+                    written = self._write_layer(
+                        layer_name, paths, closed, title,
+                        ask_overwrite=False, activate=False,
+                        save_profile_values=False
+                    )
+                    if written:
+                        done += 1
+                    else:
+                        skipped += 1
+                    processed += 1
+
+                except Exception as ex:
+                    failed.append("%s: %s: %s" % (name, type(ex).__name__, ex))
+                    processed += 1
+                finally:
+                    # FontStore.raw() caches each glyph. Release it after this
+                    # iteration so a long font-wide run does not retain the
+                    # complete font's outlines in Python memory.
+                    try:
+                        self.store._cache.pop((str(name), False), None)
+                    except Exception:
+                        pass
+                    raw = None
+                    result = None
+                    paths = None
+                    self.raw = None
+                    self.analysis = None
+                    self.current_name = ""
+                    self.predicted = []
+                    self.axes = []
+
+                self._set_batch_progress(
+                    processed, total,
+                    "Обработано %d / %d — готово: %d, без геометрии: %d, ошибок: %d" %
+                    (processed, total, done, no_geometry, len(failed))
+                )
+                if processed % 12 == 0:
+                    gc.collect()
+
+                if self._batch_cancel_requested:
+                    cancelled = True
+                    break
+
+        finally:
+            self.raw, self.analysis, self.current_name = old_state[0], old_state[1], old_state[2]
+            self.predicted, self.axes = old_state[3], old_state[4]
+            self.preview.set_data(self.raw, self.analysis, self.predicted, self.axes)
+            self._set_batch_controls(False)
+            gc.collect()
+
+        elapsed = max(0.0, time.perf_counter() - started)
+        minutes = int(elapsed // 60)
+        seconds = int(elapsed % 60)
         summary = [
             title,
             "Исходный мастер: %s" % self.store.layer_name,
             "Всего глифов: %d" % total,
+            "Обработано: %d" % processed,
             "Слои созданы или обновлены: %d" % done,
             "Без подходящей геометрии: %d" % no_geometry,
             "Пропущено: %d" % skipped,
             "Ошибок: %d" % len(failed),
+            "Время: %02d:%02d" % (minutes, seconds),
         ]
         if failed:
             summary.append("")
@@ -1031,7 +1162,34 @@ class StrokeLabDialog(QtGui.QDialog):
             summary.extend(failed[:30])
             if len(failed) > 30:
                 summary.append("... и ещё %d" % (len(failed) - 30))
-        self.info.setPlainText("\n".join(summary))
+        if cancelled:
+            summary.append("")
+            summary.append("ОБРАБОТКА ОСТАНОВЛЕНА ПО ЗАПРОСУ.")
+            self.batch_status.setText(
+                "ОСТАНОВЛЕНО — обработано %d из %d. Можно закрыть окно." %
+                (processed, total)
+            )
+        else:
+            summary.append("")
+            summary.append("ГОТОВО — обработка завершена. Можно закрыть окно.")
+            self._set_batch_progress(
+                total, total,
+                "ГОТОВО — %d / %d глифов. Можно закрыть окно." % (processed, total)
+            )
+        self.info.setPlainText("\\n".join(summary))
+
+        try:
+            QtGui.QMessageBox.information(
+                self,
+                "StrokeLab — пакетная обработка",
+                ("Обработка остановлена.\\n" if cancelled else "Обработка завершена.\\n") +
+                "Глифов обработано: %d из %d.\\n"
+                "Создано/обновлено слоёв: %d.\\n"
+                "Ошибок: %d.\\n\\n"
+                "Окно StrokeLab можно закрыть." % (processed, total, done, len(failed))
+            )
+        except Exception:
+            pass
 
     def create_all_thin_layers(self):
         try:
