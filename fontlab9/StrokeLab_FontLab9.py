@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.53"
+BUILD_ID = "2026-12-22.54"
 STROKELAB_PANEL_ID = 1398037570
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
@@ -192,140 +192,6 @@ def _package_id(package):
         return int(value)
     except Exception:
         return None
-
-
-def _clone_font_package(source_package, purpose, return_font_owner=False):
-    """Create a validated independent copy through FontLab's flPackage copy constructor.
-
-    The previous fgFont.copyFrom fallback could crash FontLab during validation.
-    Failure is now reported without entering that unsafe low-level path.
-    """
-    _diag_log("clone: begin", purpose)
-    source_id = _member_value(source_package, "id", None)
-    source_font = _member_value(source_package, "fgPackage", None)
-    if source_font is None:
-        raise RuntimeError("Source FontLab package has no fgPackage.")
-    source_names = set(str(name) for name in list(source_font.keys()))
-    source_masters = [str(v) for v in
-                      list(_member_value(source_package, "masters", []) or [])]
-    if not source_masters:
-        source_masters = [str(v) for v in
-                          list(_member_value(source_package, "fontLayerOrder", []) or [])]
-    _diag_log("clone: source snapshot",
-              "id=%s; glyphs=%d; masters=%s" %
-              (source_id, len(source_names), source_masters))
-
-    def validate(candidate, method_name):
-        if candidate is None:
-            raise RuntimeError("%s produced None" % method_name)
-        candidate_id = _member_value(candidate, "id", None)
-        _diag_log("clone validate: candidate id",
-                  "source=%s; copy=%s" % (source_id, candidate_id))
-        if source_id not in (None, 0, "") and candidate_id not in (None, 0, ""):
-            if int(source_id) == int(candidate_id):
-                raise RuntimeError("%s returned the source package, not a copy" % method_name)
-
-        candidate_font = _member_value(candidate, "fgPackage", None)
-        _diag_log("clone validate: fgPackage",
-                  type(candidate_font).__name__ if candidate_font is not None else "None")
-        if candidate_font is None:
-            raise RuntimeError("%s produced a package without fgPackage" % method_name)
-        candidate_names = set(str(name) for name in list(candidate_font.keys()))
-        _diag_log("clone validate: glyph count", len(candidate_names))
-        if candidate_names != source_names:
-            raise RuntimeError(
-                "%s produced an incomplete glyph set (source %d, copy %d)" %
-                (method_name, len(source_names), len(candidate_names))
-            )
-
-        candidate_masters = [str(v) for v in
-                             list(_member_value(candidate, "masters", []) or [])]
-        if not candidate_masters:
-            candidate_masters = [str(v) for v in
-                                 list(_member_value(candidate, "fontLayerOrder", []) or [])]
-        _diag_log("clone validate: masters", candidate_masters)
-        if source_masters and candidate_masters != source_masters:
-            raise RuntimeError(
-                "%s did not preserve masters/order (source=%s, copy=%s)" %
-                (method_name, source_masters, candidate_masters)
-            )
-
-        if source_names:
-            sample_name = sorted(source_names)[0]
-            _diag_log("clone validate: sample glyph", sample_name)
-            source_glyph = source_package.findName(sample_name)
-            candidate_glyph = candidate.findName(sample_name)
-            if source_glyph is None or candidate_glyph is None:
-                raise RuntimeError("%s lost representative glyph %s" %
-                                   (method_name, sample_name))
-            source_layers = [str(_member_value(layer, "name", "")) for layer in
-                             list(_member_value(source_glyph, "layers", []) or [])]
-            candidate_layers = [str(_member_value(layer, "name", "")) for layer in
-                                list(_member_value(candidate_glyph, "layers", []) or [])]
-            _diag_log("clone validate: sample layers",
-                      "source=%s; copy=%s" % (source_layers, candidate_layers))
-            if source_layers and candidate_layers != source_layers:
-                raise RuntimeError(
-                    "%s did not preserve glyph layers for %s (source=%s, copy=%s)" %
-                    (method_name, sample_name, source_layers, candidate_layers)
-                )
-
-            if source_masters:
-                master_name = source_masters[0]
-                geometry_samples = []
-                if ".notdef" in source_names:
-                    geometry_samples.append(".notdef")
-                for candidate_name in sorted(source_names):
-                    if candidate_name in geometry_samples:
-                        continue
-                    source_sample = source_package.findName(candidate_name)
-                    source_layer = source_sample.findLayer(master_name) if source_sample else None
-                    source_stats = _layer_geometry_stats(source_layer)
-                    if source_stats[1] > 0 and len(geometry_samples) < 5:
-                        geometry_samples.append(candidate_name)
-                    if len(geometry_samples) >= 5:
-                        break
-                _diag_log("clone validate: geometry samples", geometry_samples)
-                for geometry_name in geometry_samples:
-                    source_sample = source_package.findName(geometry_name)
-                    copied_sample = candidate.findName(geometry_name)
-                    source_layer = source_sample.findLayer(master_name) if source_sample else None
-                    copied_layer = copied_sample.findLayer(master_name) if copied_sample else None
-                    source_stats = _layer_geometry_stats(source_layer)
-                    copied_stats = _layer_geometry_stats(copied_layer)
-                    _diag_log("clone validate: sample geometry",
-                              "%s/%s source=%s copy=%s" %
-                              (geometry_name, master_name, source_stats, copied_stats))
-                    if source_stats != copied_stats:
-                        raise RuntimeError(
-                            "%s did not preserve master geometry for %s/%s "
-                            "(source=%s, copy=%s)" %
-                            (method_name, geometry_name, master_name,
-                             source_stats, copied_stats)
-                        )
-        return candidate
-
-    try:
-        _diag_log("clone: before fl.flPackage(source_package)")
-        candidate = fl.flPackage(source_package)
-        _diag_log("clone: copy constructor returned",
-                  type(candidate).__name__ if candidate is not None else "None")
-        candidate = validate(candidate, "fl.flPackage(source_package)")
-        _diag_log("clone: copy constructor validated")
-        if return_font_owner:
-            owner = _member_value(candidate, "fgPackage", None)
-            if owner is None:
-                raise RuntimeError("Validated copy has no retained FontGate owner.")
-            return candidate, owner
-        return candidate
-    except Exception as ex:
-        _diag_log("clone: safe copy constructor failed",
-                  "%s: %s" % (type(ex).__name__, ex))
-        raise RuntimeError(
-            "FontLab could not create a safe private copy for %s using "
-            "flPackage(source_package): %s: %s. The unsafe fgFont.copyFrom fallback "
-            "was not attempted." % (purpose, type(ex).__name__, ex)
-        )
 
 
 
@@ -506,10 +372,6 @@ class FontStore:
         self.char_of = {}
         self.cp_of = {}
         self._cache = {}
-        # Lazily-created private copy used only for FontLab's native Remove Overlap action.
-        # Keep both wrappers alive; some FontLab bindings require the FontGate owner.
-        self._overlap_package = None
-        self._overlap_font_owner = None
 
         try:
             current_fg = fl.CurrentGlyph()
@@ -555,84 +417,14 @@ class FontStore:
             return "%s  (U+%04X %s)" % (name, ord(ch), ch)
         return name
 
-    def _native_overlap_glyph(self, name):
-        """Return the glyph from a private package clone after native Remove Overlap."""
-        if self._overlap_package is None:
-            try:
-                _diag_log("overlap: creating private package copy", name)
-                self._overlap_package, self._overlap_font_owner = _clone_font_package(
-                    self.package, "Remove Overlap", return_font_owner=True
-                )
-                _diag_log("overlap: private package copy ready",
-                          "package_id=%s; owner=%s" %
-                          (_member_value(self._overlap_package, "id", None),
-                           type(self._overlap_font_owner).__name__))
-            except Exception:
-                self._overlap_package = None
-                self._overlap_font_owner = None
-                raise
-
-        package = self._overlap_package
-        _diag_log("overlap: selecting master", self.layer_name)
-        try:
-            package.setMaster(self.layer_name)
-            _diag_log("overlap: master selected", self.layer_name)
-        except Exception as ex:
-            raise RuntimeError(
-                "FontLab cannot select master %s in the private copy: %s" %
-                (self.layer_name, ex)
-            )
-
-        _diag_log("overlap: locating glyph in private copy", name)
-        glyph = package.findName(name)
-        if not glyph:
-            raise RuntimeError("Glyph %s is missing from the private overlap copy." % name)
-        _diag_log("overlap: glyph found in private copy",
-                  "name=%s; id=%s" % (name, _member_value(glyph, "id", None)))
-
-        # "Edit > Edit Across Elements" is exposed as editorAcrossShapes in FL9.
-        # Without it Remove Overlap sees only the current element and can leave
-        # the other element rows untouched. Enable it for this private-copy
-        # operation only, then restore the user's application preference.
-        preferences = None
-        previous_across_elements = None
-        try:
-            preferences = fl.flPreferences.instance()
-            previous_across_elements = _member_value(
-                preferences, "editorAcrossShapes", None
-            )
-            if previous_across_elements is None:
-                raise RuntimeError(
-                    "FontLab does not expose editorAcrossShapes; "
-                    "cross-element overlap removal cannot be enabled."
-                )
-            preferences.editorAcrossShapes = True
-            _diag_log("overlap: before native remove_overlap action", name)
-            # FontLab's action engine; layer mode 0 is the selected/current master.
-            package.runActions([glyph], ['{"id":"remove_overlap"}'], 0, False)
-            _diag_log("overlap: native remove_overlap action completed", name)
-        except Exception as ex:
-            raise RuntimeError(
-                "FontLab native Remove Overlap across elements failed for %s "
-                "(master %s): %s" % (name, self.layer_name, ex)
-            )
-        finally:
-            if preferences is not None and previous_across_elements is not None:
-                try:
-                    preferences.editorAcrossShapes = bool(previous_across_elements)
-                except Exception:
-                    pass
-        return glyph
-
-    def raw(self, name, remove_overlaps=False):
-        key = (str(name), bool(remove_overlaps))
+    def raw(self, name):
+        key = str(name)
         if key not in self._cache:
-            self._cache[key] = self._load(str(name), bool(remove_overlaps))
+            self._cache[key] = self._load(key)
         return self._cache[key]
 
-    def _load(self, name, remove_overlaps=False):
-        glyph = (self._native_overlap_glyph(name) if remove_overlaps
-                 else self.package.findName(name))
+    def _load(self, name):
+        glyph = self.package.findName(name)
         if not glyph:
             raise ValueError("Glyph not found in current font: " + name)
         layer = glyph.findLayer(self.layer_name)
@@ -670,7 +462,6 @@ PARAM_LABELS = {
     "flat_tol": "Допуск прямолинейности кривой",
     "split_extrema": "Разрезать в экстремумах",
     "split_inflections": "Разрезать в точках перегиба",
-    "remove_overlaps": "Удалять наложения (штатная операция FontLab)",
     "max_dev": "Максимальное отклонение нормалей, °",
     "disc_slack": "Строгость проверки пустого круга",
     "merge_deg": "Угол склейки дуговых осей, °",
@@ -858,7 +649,6 @@ class StrokeLabDialog(QtGui.QDialog):
         self.store = FontStore()
         # One shared parameter set is used for every glyph, regardless of its geometry class.
         self.params = Params()
-        self.params.remove_overlaps = False
         self.analysis = None
         self.raw = None
         self.current_name = ""
@@ -940,6 +730,11 @@ class StrokeLabDialog(QtGui.QDialog):
         self.thin_button = QtGui.QPushButton("Создать слой StrokeLab Thin")
         self.axes_button = QtGui.QPushButton("Создать слой StrokeLab Axes")
         self.close_button = QtGui.QPushButton("Закрыть")
+        overlap_note = QtGui.QLabel(
+            "Объединение контуров выполняется вручную в FontLab после генерации Thin (Ctrl+F10)."
+        )
+        overlap_note.setWordWrap(True)
+        controls_layout.addWidget(overlap_note)
         controls_layout.addWidget(self.analyze_button)
         controls_layout.addWidget(self.thin_button)
         controls_layout.addWidget(self.axes_button)
@@ -1089,13 +884,6 @@ class StrokeLabDialog(QtGui.QDialog):
                 widget.setSingleStep(0.05 if float(default) < 1.0 else 0.5)
                 widget.setValue(float(default))
                 form.addRow(label, widget)
-            if name == "remove_overlaps":
-                widget.setEnabled(True)
-                widget.setToolTip(
-                    "Использует Remove Overlap со включённым Edit Across Elements "
-                    "во временной копии документа. Операция обрабатывает отдельные "
-                    "контурные элементы в выбранном мастере; исходный шрифт не изменяется."
-                )
             self.param_widgets[name] = widget
 
         scroll.setWidget(form_widget)
@@ -1151,7 +939,7 @@ class StrokeLabDialog(QtGui.QDialog):
             return
 
         try:
-            raw = self.store.raw(name, False)
+            raw = self.store.raw(name)
             self.raw = raw
             self.analysis = None
             self.current_name = name
@@ -1177,12 +965,9 @@ class StrokeLabDialog(QtGui.QDialog):
             )
 
     def _analyze_glyph(self, name):
-        """Analyze raw geometry, then repeat on native overlap-cleaned geometry if enabled."""
-        raw = self.store.raw(name, False)
+        """Analyze the original glyph outlines without automatic contour merging."""
+        raw = self.store.raw(name)
         result = analyze(raw, self.store.upm, self.params)
-        if bool(self.params.remove_overlaps):
-            raw = self.store.raw(name, True)
-            result = analyze(raw, self.store.upm, self.params)
         return raw, result
 
     def analyze_current(self):
@@ -1355,33 +1140,9 @@ class StrokeLabDialog(QtGui.QDialog):
                     )
                 attached_contours += 1
 
-            overlap_applied = False
             if attached_contours:
                 layer.addShape(native_shape)
                 created_shapes = 1
-
-                # Match the user's Ctrl+F10 (Contour > Remove Overlap) step.
-                # Run only after every Thin contour has been attached to the
-                # single output element.
-                if closed and layer_name == "StrokeLab Thin":
-                    previous_active_layer = _member_value(glyph, "activeLayer", None)
-                    try:
-                        glyph.activeLayer = layer
-                        package.runActions(
-                            [glyph], ['{"id":"remove_overlap"}'], 0, True
-                        )
-                        overlap_applied = True
-                    except Exception as overlap_error:
-                        raise RuntimeError(
-                            "Thin element was created, but FontLab Remove Overlap "
-                            "(Ctrl+F10) failed: %s" % overlap_error
-                        )
-                    finally:
-                        if not activate and previous_active_layer is not None:
-                            try:
-                                glyph.activeLayer = previous_active_layer
-                            except Exception:
-                                pass
 
             readback = list(_member_value(layer, "shapes", []) or [])
             if len(readback) != created_shapes:
@@ -1426,12 +1187,11 @@ class StrokeLabDialog(QtGui.QDialog):
                 self.info.setPlainText(
                     "%s\nГлиф: %s\nСлой: %s (активирован)\nПутей на входе: %d\n"
                     "Сегментов: %d; узлов: %d\nЭлементов: %d; контуров: %d; узлов после чтения: %d\n"
-                    "Remove Overlap (Ctrl+F10): %s\n"
+                    "Объединение контуров: вручную при необходимости (Ctrl+F10).\n"
                     "Пропущено путей: %d\nИсходный слой «%s» не изменялся.\n"
                     "Проверьте результат и Undo/Redo в FontLab." %
                     (title, self.current_name, layer_name, len(segment_paths), input_segments,
                      input_nodes, created_shapes, readback_contours, readback_nodes,
-                     ("выполнен" if overlap_applied else "не применялся"),
                      skipped_paths, self.store.layer_name)
                 )
         finally:
@@ -1628,8 +1388,7 @@ class StrokeLabDialog(QtGui.QDialog):
                     # iteration so a long font-wide run does not retain the
                     # complete font's outlines in Python memory.
                     try:
-                        self.store._cache.pop((str(name), False), None)
-                        self.store._cache.pop((str(name), True), None)
+                        self.store._cache.pop(str(name), None)
                     except Exception:
                         pass
                     raw = None
@@ -2592,7 +2351,6 @@ class Params:
     flat_tol: float = 2.0  # кривая, отклоняющаяся от хорды не больше, считается прямой (ед. шрифта)
     split_extrema: bool = False  # резать кривые в экстремумах
     split_inflections: bool = False  # резать кривые в точках перегиба
-    remove_overlaps: bool = True  # удалять наложения контуров (нужен skia-pathops)
     max_dev: float = 22.0  # макс. отклонение нормалей двух сторон штриха, градусы
     disc_slack: float = 1.0  # строгость проверки пустого круга (0.5 мягко .. 1.0 строго)
     merge_deg: float = 22.0  # допуск угла при склейке осей-дуг, градусы
