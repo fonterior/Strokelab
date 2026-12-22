@@ -419,10 +419,10 @@ class StrokeLabPreview(QtGui.QWidget):
             painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
         except Exception:
             pass
-        painter.fillRect(self.rect(), QtGui.QColor(250, 250, 250))
+        painter.fillRect(_member_value(self, "rect"), QtGui.QColor(250, 250, 250))
         if self.raw is None:
             painter.setPen(QtGui.QColor(110, 110, 110))
-            painter.drawText(self.rect(), QtCore.Qt.AlignCenter, "Выберите глиф и нажмите «Анализировать».")
+            painter.drawText(_member_value(self, "rect"), QtCore.Qt.AlignCenter, "Выберите глиф и нажмите «Анализировать».")
             painter.end()
             return
         bbox = self.raw.bbox()
@@ -432,12 +432,12 @@ class StrokeLabPreview(QtGui.QWidget):
         x0, y0, x1, y1 = bbox
         w = max(1.0, x1 - x0)
         h = max(1.0, y1 - y0)
-        sx = max(1.0, (self.width() - 44.0) / w)
-        sy = max(1.0, (self.height() - 44.0) / h)
+        sx = max(1.0, (_member_value(self, "width", 420) - 44.0) / w)
+        sy = max(1.0, (_member_value(self, "height", 300) - 44.0) / h)
         scale = min(sx, sy)
         cx, cy = (x0 + x1) * 0.5, (y0 + y1) * 0.5
         painter.save()
-        painter.translate(self.width() * 0.5, self.height() * 0.5)
+        painter.translate(_member_value(self, "width", 420) * 0.5, _member_value(self, "height", 300) * 0.5)
         painter.scale(scale, -scale)
         painter.translate(-cx, -cy)
 
@@ -644,16 +644,16 @@ class StrokeLabDialog(QtGui.QDialog):
                     continue
                 current = getattr(prm, name)
                 if isinstance(current, bool):
-                    value = bool(widget.isChecked())
+                    value = bool(_member_value(widget, "isChecked", False))
                 elif isinstance(current, int):
-                    value = int(widget.value())
+                    value = int(_member_value(widget, "value", current))
                 else:
-                    value = float(widget.value())
+                    value = float(_member_value(widget, "value", current))
                 setattr(prm, name, value)
             prm.remove_overlaps = False
 
     def _glyph_name(self):
-        return str(self.glyph_combo.currentText())
+        return str(_member_value(self.glyph_combo, "currentText", "") or "")
 
     def analyze_current(self):
         try:
