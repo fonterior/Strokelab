@@ -26,7 +26,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.3"
+BUILD_ID = "2026-12-22.4"
 
 # The native script intentionally has no boolean-path dependency.
 HAVE_PATHOPS = False
@@ -355,21 +355,38 @@ PARAM_LIMITS = {
 }
 
 
+def _new_native_node(point, node_type):
+    """Create an flNode through the scalar overload, avoiding Qt wrapper mismatches."""
+    x, y = float(point[0]), float(point[1])
+    try:
+        return fl.flNode(x, y, nodeType=node_type)
+    except Exception as scalar_error:
+        # Fallback to the QPointF overload documented by FontLab.
+        try:
+            return fl.flNode(QtCore.QPointF(x, y), nodeType=node_type)
+        except Exception as point_error:
+            raise RuntimeError(
+                "Cannot create FontLab node type=%s at (%.3f, %.3f). "
+                "Scalar overload: %s; QPointF overload: %s" %
+                (node_type, x, y, scalar_error, point_error)
+            )
+
+
 def _native_nodes_from_segments(segments, closed):
     """Create an ordered native node sequence from L/C segments."""
     if not segments:
         return []
     first = segments[0][1][0]
-    nodes = [fl.flNode(QtCore.QPointF(float(first[0]), float(first[1])), nodeType="on")]
+    nodes = [_new_native_node(first, "on")]
     for kind, points in segments:
         if kind == "L":
             endpoint = points[1]
-            nodes.append(fl.flNode(QtCore.QPointF(float(endpoint[0]), float(endpoint[1])), nodeType="on"))
+            nodes.append(_new_native_node(endpoint, "on"))
         else:
             p1, p2, endpoint = points[1], points[2], points[3]
-            nodes.append(fl.flNode(QtCore.QPointF(float(p1[0]), float(p1[1])), nodeType="curve"))
-            nodes.append(fl.flNode(QtCore.QPointF(float(p2[0]), float(p2[1])), nodeType="curve"))
-            nodes.append(fl.flNode(QtCore.QPointF(float(endpoint[0]), float(endpoint[1])), nodeType="on"))
+            nodes.append(_new_native_node(p1, "curve"))
+            nodes.append(_new_native_node(p2, "curve"))
+            nodes.append(_new_native_node(endpoint, "on"))
     if closed and len(nodes) > 1:
         last = nodes[-1]
         if str(_member_value(last, "type", "on")).lower().endswith("on"):
@@ -378,7 +395,6 @@ def _native_nodes_from_segments(segments, closed):
             if math.hypot(lx - first[0], ly - first[1]) < 1e-5:
                 nodes.pop()
     return nodes
-
 
 def _segments_path(contours, close=True):
     path = QtGui.QPainterPath()
@@ -774,7 +790,24 @@ class StrokeLabDialog(QtGui.QDialog):
                     skipped_paths += 1
                     continue
 
-                native_contour = fl.flContour(nodes, bool(closed))
+                # Build contours incrementally. This avoids PythonQt selecting
+                # the list(QPointF) overload for a Python list of flNode objects.
+                native_contour = fl.flContour()
+                for node_index, native_node in enumerate(nodes):
+                    try:
+                        native_contour.add(native_node)
+                    except Exception as add_error:
+                        raise RuntimeError(
+                            "Cannot append node %d/%d to native contour: %s" %
+                            (node_index + 1, len(nodes), add_error)
+                        )
+                native_contour.closed = bool(closed)
+                contour_nodes_count = int(_member_value(native_contour, "nodesCount", 0) or 0)
+                if contour_nodes_count != len(nodes):
+                    raise RuntimeError(
+                        "Native contour node count mismatch: expected %d, got %d." %
+                        (len(nodes), contour_nodes_count)
+                    )
                 native_shape = fl.flShape()
                 native_shape.addContour(native_contour, False, True)
 
