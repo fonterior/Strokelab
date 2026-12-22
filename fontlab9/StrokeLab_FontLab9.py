@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.12"
+BUILD_ID = "2026-12-22.13"
 
 # The native script intentionally has no boolean-path dependency.
 HAVE_PATHOPS = False
@@ -221,6 +221,9 @@ class FontStore:
         self.char_of = {}
         self.cp_of = {}
         self._cache = {}
+        # Lazily-created private copy used only for FontLab's native Remove Overlap action.
+        # Keeping it separate guarantees that overlap removal never edits the open source font.
+        self._overlap_package = None
 
         try:
             current_fg = fl.CurrentGlyph()
@@ -266,14 +269,54 @@ class FontStore:
             return "%s  (U+%04X %s)" % (name, ord(ch), ch)
         return name
 
+    def _native_overlap_glyph(self, name):
+        """Return the glyph from a private package clone after native Remove Overlap."""
+        if self._overlap_package is None:
+            try:
+                cloned_object = self.package.clone()
+            except Exception as ex:
+                raise RuntimeError("Cannot create a private FontLab copy for Remove Overlap: %s" % ex)
+            if cloned_object is None:
+                raise RuntimeError("FontLab returned an empty package clone for Remove Overlap.")
+            self._overlap_package = fl.flPackage(cloned_object)
+            source_id = _member_value(self.package, "id", None)
+            clone_id = _member_value(self._overlap_package, "id", None)
+            if source_id not in (None, 0, "") and clone_id not in (None, 0, ""):
+                if int(source_id) == int(clone_id):
+                    self._overlap_package = None
+                    raise RuntimeError("FontLab package clone is not independent; source font was not touched.")
+
+        package = self._overlap_package
+        try:
+            package.setMaster(self.layer_name)
+        except Exception as ex:
+            raise RuntimeError(
+                "FontLab cannot select master %s in the private copy: %s" %
+                (self.layer_name, ex)
+            )
+
+        glyph = package.findName(name)
+        if not glyph:
+            raise RuntimeError("Glyph %s is missing from the private overlap copy." % name)
+        try:
+            # FontLab's own action engine; layer mode 0 means the selected/current master.
+            package.runActions([glyph], ['{"id":"remove_overlap"}'], 0, False)
+        except Exception as ex:
+            raise RuntimeError(
+                "FontLab native Remove Overlap failed for %s (master %s): %s" %
+                (name, self.layer_name, ex)
+            )
+        return glyph
+
     def raw(self, name, remove_overlaps=False):
-        key = (str(name), False)
+        key = (str(name), bool(remove_overlaps))
         if key not in self._cache:
-            self._cache[key] = self._load(str(name))
+            self._cache[key] = self._load(str(name), bool(remove_overlaps))
         return self._cache[key]
 
-    def _load(self, name):
-        glyph = self.package.findName(name)
+    def _load(self, name, remove_overlaps=False):
+        glyph = (self._native_overlap_glyph(name) if remove_overlaps
+                 else self.package.findName(name))
         if not glyph:
             raise ValueError("Glyph not found in current font: " + name)
         layer = glyph.findLayer(self.layer_name)
@@ -311,7 +354,7 @@ PARAM_LABELS = {
     "flat_tol": "Допуск прямолинейности кривой",
     "split_extrema": "Разрезать в экстремумах",
     "split_inflections": "Разрезать в точках перегиба",
-    "remove_overlaps": "Удаление наложений (не поддерживается без pathops)",
+    "remove_overlaps": "Удалять наложения (штатная операция FontLab)",
     "max_dev": "Максимальное отклонение нормалей, °",
     "disc_slack": "Строгость проверки пустого круга",
     "merge_deg": "Угол склейки дуговых осей, °",
@@ -682,8 +725,11 @@ class StrokeLabDialog(QtGui.QDialog):
                 widget.setValue(float(default))
                 form.addRow(label, widget)
             if name == "remove_overlaps":
-                widget.setEnabled(False)
-                widget.setToolTip("Внешняя библиотека pathops намеренно не используется.")
+                widget.setEnabled(True)
+                widget.setToolTip(
+                    "Использует штатную операцию FontLab во временной копии документа. "
+                    "Исходные контуры и слои шрифта не изменяются."
+                )
             self.param_widgets[(profile_key, name)] = widget
 
         scroll.setWidget(form_widget)
@@ -705,17 +751,25 @@ class StrokeLabDialog(QtGui.QDialog):
                 else:
                     value = float(_member_value(widget, "value", current))
                 setattr(prm, name, value)
-            prm.remove_overlaps = False
 
     def _glyph_name(self):
         return str(_member_value(self.glyph_combo, "currentText", "") or "")
+
+    def _analyze_glyph(self, name):
+        """Analyze raw geometry, then repeat on native overlap-cleaned geometry if enabled."""
+        raw = self.store.raw(name, False)
+        result = analyze(raw, self.store.upm, self.profiles)
+        initial_profile = self.profiles[result.glyph_class]
+        if bool(initial_profile.remove_overlaps):
+            raw = self.store.raw(name, True)
+            result = analyze(raw, self.store.upm, self.profiles)
+        return raw, result
 
     def analyze_current(self):
         try:
             self._save_profile_values()
             name = self._glyph_name()
-            raw = self.store.raw(name, False)
-            result = analyze(raw, self.store.upm, self.profiles)
+            raw, result = self._analyze_glyph(name)
             active_profile = self.profiles[result.glyph_class]
             options = ExportOptions(mode="thin", thin_ratio=active_profile.thin_ratio,
                                     use_pathops=False)
@@ -1061,8 +1115,7 @@ class StrokeLabDialog(QtGui.QDialog):
                 result = None
                 paths = None
                 try:
-                    raw = self.store.raw(name, False)
-                    result = analyze(raw, self.store.upm, self.profiles)
+                    raw, result = self._analyze_glyph(name)
 
                     self._set_batch_progress(
                         index, total,
@@ -1110,6 +1163,7 @@ class StrokeLabDialog(QtGui.QDialog):
                     # complete font's outlines in Python memory.
                     try:
                         self.store._cache.pop((str(name), False), None)
+                        self.store._cache.pop((str(name), True), None)
                     except Exception:
                         pass
                     raw = None
