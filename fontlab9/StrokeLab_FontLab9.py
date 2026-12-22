@@ -545,13 +545,13 @@ class StrokeLabDialog(QtGui.QDialog):
                 connection_errors.append(label + ": " + detail)
 
         startup_text = (
-            "StrokeLab использует геометрию открытого шрифта FontLab.\\n"
-            "Исходный мастер не изменяется. Результаты записываются в отдельные слои.\\n"
-            "Составные глифы в этой первой сборке пропускаются с диагностикой.\\n"
+            "StrokeLab использует геометрию открытого шрифта FontLab.\n"
+            "Исходный мастер не изменяется. Результаты записываются в отдельные слои.\n"
+            "Составные глифы в этой первой сборке пропускаются с диагностикой.\n"
             "Подключено кнопок: %d из %d." % (connected_count, len(button_connections))
         )
         if connection_errors:
-            startup_text += "\\nОшибки подключения сигналов:\\n" + "\\n".join(connection_errors)
+            startup_text += "\nОшибки подключения сигналов:\n" + "\n".join(connection_errors)
         self.info.setPlainText(startup_text)
 
     def _connect(self, widget, signal, callback, label):
@@ -565,7 +565,7 @@ class StrokeLabDialog(QtGui.QDialog):
             except Exception:
                 import traceback
                 self.info.setPlainText(
-                    "Ошибка обработчика «%s»:\\n%s" %
+                    "Ошибка обработчика «%s»:\n%s" %
                     (label, traceback.format_exc())
                 )
                 return None
