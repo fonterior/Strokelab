@@ -895,6 +895,7 @@ class StrokeLabDialog(QtGui.QDialog):
             except Exception:
                 pass
             if report:
+                self.info.setPlainText(
                     "%s\\nГлиф: %s\\nСлой: %s (активирован)\\nПутей на входе: %d\\n"
                     "Сегментов: %d; узлов: %d\\nФигур: %d; контуров: %d; узлов после чтения: %d\\n"
                     "Пропущено путей: %d\\nИсходный слой «%s» не изменялся.\\n"
