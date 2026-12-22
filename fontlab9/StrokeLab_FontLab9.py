@@ -821,12 +821,21 @@ class StrokeLabDialog(QtGui.QDialog):
                      readback_contours, readback_nodes, skipped_paths)
                 )
 
+            # Make the newly populated layer immediately visible in the editor.
+            try:
+                layer.isVisible = True
+            except Exception:
+                pass
+            try:
+                glyph.activeLayer = layer
+            except Exception:
+                pass
             try:
                 fl.Update(glyph)
             except Exception:
                 pass
             self.info.setPlainText(
-                "%s\\nГлиф: %s\\nСлой: %s\\nПутей на входе: %d\\n"
+                "%s\\nГлиф: %s\\nСлой: %s (активирован)\\nПутей на входе: %d\\n"
                 "Сегментов: %d; узлов: %d\\nФигур: %d; контуров: %d; узлов после чтения: %d\\n"
                 "Пропущено путей: %d\\nИсходный слой «%s» не изменялся.\\n"
                 "Проверьте результат и Undo/Redo в FontLab." %
