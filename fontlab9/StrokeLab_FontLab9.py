@@ -227,7 +227,10 @@ class FontStore:
         except Exception:
             active_name = ""
 
-        masters = [str(v) for v in list(_member_value(self.package, "fontLayerOrder", []) or [])]
+        masters_data = list(_member_value(self.package, "masters", []) or [])
+        if not masters_data:
+            masters_data = list(_member_value(self.package, "fontLayerOrder", []) or [])
+        masters = [str(v) for v in masters_data]
         master_default = str(_member_value(self.package, "master", "") or
                              _member_value(self.package, "defaultMaster", "") or "")
         if active_name in masters:
@@ -440,7 +443,10 @@ class StrokeLabPreview(QtGui.QWidget):
 
         original_path = _segments_path(self.raw.contours, True)
         painter.fillPath(original_path, QtGui.QColor(225, 226, 230))
-        painter.setBrush(QtCore.Qt.NoBrush)
+        try:
+            painter.setBrush(QtCore.Qt.NoBrush)
+        except Exception:
+            pass
         painter.setPen(QtGui.QPen(QtGui.QColor(35, 37, 42), 1.4 / scale))
         painter.drawPath(original_path)
 
@@ -744,10 +750,10 @@ class StrokeLabDialog(QtGui.QDialog):
                     )
 
     def create_thin_layer(self):
-        if not self.analysis and not self.analyze_current():
+        self._save_profile_values()
+        if not self.analyze_current():
             return
         try:
-            self._save_profile_values()
             prm = self.profiles[self.analysis.glyph_class]
             result = glyph_contours(
                 self.analysis,
@@ -762,10 +768,10 @@ class StrokeLabDialog(QtGui.QDialog):
             self.info.setPlainText("Ошибка записи StrokeLab Thin:\n%s: %s" % (type(ex).__name__, ex))
 
     def create_axes_layer(self):
-        if not self.analysis and not self.analyze_current():
+        self._save_profile_values()
+        if not self.analyze_current():
             return
         try:
-            self._save_profile_values()
             result = glyph_centerline_paths(self.analysis)
             if not result:
                 self.info.setPlainText("Открытые осевые пути не найдены.")
