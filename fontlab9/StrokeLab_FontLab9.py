@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.30"
+BUILD_ID = "2026-12-22.31"
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
 _DIAG_LOG_PATH = os.path.join(
@@ -87,6 +87,111 @@ def _layer_geometry_stats(layer):
         contours += shape_contours
         nodes += shape_nodes
     return len(shapes), contours, nodes
+
+
+def _duplicate_fonts_ui_control():
+    """Locate FontLab's native Duplicate Fonts command in the live UI."""
+    main_window = fl.MainWindow()
+    if main_window is None:
+        raise RuntimeError("FontLab main window is unavailable.")
+
+    roots = [main_window]
+    try:
+        for widget in list(QtGui.QApplication.topLevelWidgets()):
+            if widget is not None and all(widget is not root for root in roots):
+                roots.append(widget)
+    except Exception:
+        pass
+
+    classes = []
+    for class_name in ("QAction", "QToolButton", "QPushButton", "QAbstractButton"):
+        candidate_class = getattr(QtGui, class_name, None)
+        if candidate_class is not None and candidate_class not in classes:
+            classes.append(candidate_class)
+
+    matches = []
+    seen = set()
+    for root in roots:
+        for qt_class in classes:
+            try:
+                objects = list(root.findChildren(qt_class))
+            except Exception:
+                continue
+            for obj in objects:
+                marker = id(obj)
+                if marker in seen:
+                    continue
+                seen.add(marker)
+                values = []
+                for attr in (
+                    "text", "toolTip", "statusTip", "accessibleName",
+                    "objectName", "whatsThis"
+                ):
+                    value = _member_value(obj, attr, "")
+                    if value:
+                        values.append(str(value))
+                description = " | ".join(values)
+                low = description.lower()
+                is_duplicate_fonts = (
+                    ("duplicate" in low and "font" in low) or
+                    ("дублир" in low and "шрифт" in low)
+                )
+                if not is_duplicate_fonts:
+                    continue
+                try:
+                    if not bool(_member_value(obj, "isEnabled", True)):
+                        continue
+                except Exception:
+                    pass
+                matches.append((obj, description, qt_class.__name__))
+
+    # Prefer the native QAction if the same command is exposed through both
+    # an action and its toolbar button.
+    action_matches = [item for item in matches if item[2] == "QAction"]
+    button_matches = [item for item in matches if item[2] != "QAction"]
+    chosen_pool = action_matches if action_matches else button_matches
+
+    # A single matching QAction is unambiguous even when its toolbar button
+    # exposes the same command separately.
+    unique = []
+    unique_markers = set()
+    for item in chosen_pool:
+        marker = id(item[0])
+        if marker not in unique_markers:
+            unique_markers.add(marker)
+            unique.append(item)
+
+    if len(unique) != 1:
+        diagnostic = [
+            "%s: %s" % (kind, description)
+            for _obj, description, kind in matches[:20]
+        ]
+        _diag_log("duplicate fonts: UI command matches",
+                  diagnostic if diagnostic else "none")
+        raise RuntimeError(
+            "Cannot identify exactly one native Duplicate Fonts command. "
+            "Found %d candidates. UI matches: %s" %
+            (len(unique), "; ".join(diagnostic) if diagnostic else "none")
+        )
+
+    control, description, kind = unique[0]
+    return control, kind, description
+
+
+def _workspace_packages(workspace):
+    """Return a stable Python snapshot of packages registered in the workspace."""
+    try:
+        return list(_member_value(workspace, "packages", []) or [])
+    except Exception:
+        return []
+
+
+def _package_id(package):
+    value = _member_value(package, "id", None)
+    try:
+        return int(value)
+    except Exception:
+        return None
 
 
 def _clone_font_package(source_package, purpose, return_font_owner=False):
@@ -1912,337 +2017,293 @@ class StrokeLabDialog(QtGui.QDialog):
                     pass
 
     def _create_independent_font(self, mode):
-        """Clone the complete FontLab package and transfer a prepared StrokeLab layer."""
+        """Duplicate the open font through FontLab UI, then remove its active master layer."""
         if self._batch_running:
             return
-        self._save_profile_values()
-        if mode == "thin":
-            title = "StrokeLab — новый шрифт Thin"
-            source_layer_name = "StrokeLab Thin"
-        else:
-            title = "StrokeLab — новый шрифт Axes"
-            source_layer_name = "StrokeLab Axes"
+
+        source_package = self.store.package
+        if source_package is None:
+            raise RuntimeError("StrokeLab has no source FontLab package.")
+
+        source_master_name = str(self.store.layer_name or "").strip()
+        if not source_master_name:
+            raise RuntimeError("StrokeLab could not determine the source master layer.")
 
         names = list(self.store.display_order)
         if not names:
-            self.info.setPlainText("FontLab не вернул список глифов.")
-            return
+            raise RuntimeError("FontLab returned an empty glyph list.")
 
-        # This operation transfers a prepared layer rather than re-running the
-        # analyzer. Require at least one glyph with usable generated contours.
-        prepared = 0
-        for name in names:
-            try:
-                glyph = self.store.package.findName(name)
-                source_layer = glyph.findLayer(source_layer_name) if glyph else None
-                if source_layer and any(
-                    list(_member_value(shape, "contours", []) or [])
-                    for shape in list(_member_value(source_layer, "shapes", []) or [])
-                ):
-                    prepared += 1
-            except Exception:
-                continue
-        if prepared <= 0:
-            self.info.setPlainText(
-                "Не найден подготовленный слой «%s».\n"
-                "Сначала выполни пакетную генерацию «%s — весь шрифт», "
-                "затем создай из него новый шрифт." %
-                (source_layer_name, "Thin" if mode == "thin" else "Axes")
-            )
-            return
+        # Resolve the actual native UI command before asking the user to proceed.
+        control, control_kind, control_description = _duplicate_fonts_ui_control()
+        workspace = fl.flWorkspace.instance()
+        if workspace is None:
+            raise RuntimeError("FontLab workspace is unavailable.")
+
+        source_id = _package_id(source_package)
+        existing_packages = _workspace_packages(workspace)
+        existing_ids = set(
+            package_id for package_id in
+            (_package_id(package) for package in existing_packages)
+            if package_id is not None
+        )
 
         try:
             answer = QtGui.QMessageBox.question(
-                self, "Создать новый шрифт?",
-                "Будет создана независимая копия всего документа FontLab.\n"
-                "В мастер-слое «%s» контуры будут заменены геометрией из «%s».\n"
-                "Подготовленная геометрия есть у %d из %d глифов.\n"
-                "Временные слои StrokeLab будут удалены из копии.\n"
-                "Исходный шрифт останется без изменений.\n\n"
-                "Глифы без подготовленной геометрии останутся исходными." %
-                (self.store.layer_name, source_layer_name, prepared, len(names)),
+                self,
+                "Создать копию шрифта?",
+                "FontLab штатной командой Duplicate Fonts создаст точную копию "
+                "открытого шрифта.\n\n"
+                "В новой копии будет удалён слой «%s» во всех глифах.\n"
+                "Исходный документ останется без изменений.\n"
+                "Другие слои и содержимое глифов не изменяются.\n\n"
+                "Название и структура мастеров пока не меняются." %
+                source_master_name,
                 QtGui.QMessageBox.Yes | QtGui.QMessageBox.No,
                 QtGui.QMessageBox.No
             )
             if answer != QtGui.QMessageBox.Yes:
                 return
         except Exception:
-            self.info.setPlainText("Не удалось показать подтверждение. Новый шрифт не создан.")
+            self.info.setPlainText(
+                "Не удалось показать подтверждение. Копия не создавалась."
+            )
             return
 
-        old_state = (
-            self.raw, self.analysis, self.current_name,
-            list(self.predicted), list(self.axes)
-        )
-        source_package = self.store.package
-        source_id = _member_value(source_package, "id", None)
         total = len(names)
+        removed = 0
+        missing = 0
         processed = 0
-        changed = 0
-        no_geometry = 0
-        skipped = 0
-        failed = []
-        cancelled = False
-        started = time.perf_counter()
         target_package = None
-        target_font_owner = None
-        workspace = None
+        notify_started = False
+        failed_glyph = ""
+        started = time.perf_counter()
 
         self._batch_cancel_requested = False
         self._set_batch_controls(True)
-        self._set_batch_progress(0, total, "Создание независимой копии документа FontLab…")
+        self._set_batch_progress(0, total, "Вызов Duplicate Fonts в FontLab…")
         self.info.setPlainText(
-            "Копирование полного документа. Исходный шрифт не изменяется."
+            "Создание копии штатной командой FontLab. Исходный шрифт не изменяется."
         )
 
         try:
-            _diag_log("new font: starting independent package clone", "mode=%s; glyphs=%d" % (mode, total))
-            # Clone the complete FontLab package, including masters, layers,
-            # metadata and font data. The helper validates object identity and
-            # the complete glyph-name set before any copy is activated.
-            target_package, target_font_owner = _clone_font_package(
-                source_package, "new Thin/Axes font", return_font_owner=True
+            _diag_log(
+                "duplicate fonts: invoking native UI command",
+                "%s | %s | source package id=%s" %
+                (control_kind, control_description, source_id)
             )
-            _diag_log("new font: package clone returned",
-                      "retained font owner=%s" %
-                      (type(target_font_owner).__name__ if target_font_owner is not None else "None"))
-            target_font = target_font_owner
-            _diag_log("new font: using retained FontGate font owner")
-            if target_font is None:
-                raise RuntimeError("Validated cloned package has no FontGate font.")
 
-            # _clone_font_package() has already compared the complete glyph-name
-            # set (all 876 names in this font), master order and a sample glyph's
-            # layer list. Do not enumerate the native FontGate glyph table again:
-            # in some FontLab builds repeated keys() calls can destabilize it.
-            source_names = set(self.store.display_order)
-            _diag_log("new font: glyph set validation reused", len(source_names))
+            trigger = getattr(control, "trigger", None)
+            click = getattr(control, "click", None)
+            if callable(trigger):
+                trigger()
+                _diag_log("duplicate fonts: QAction.trigger returned")
+            elif callable(click):
+                click()
+                _diag_log("duplicate fonts: button.click returned")
+            else:
+                raise RuntimeError(
+                    "Duplicate Fonts UI control has neither trigger() nor click()."
+                )
 
-            # Register and activate the cloned document through the workspace API.
-            _diag_log("new font: before flWorkspace.instance()")
-            workspace = fl.flWorkspace.instance()
-            _diag_log("new font: workspace instance obtained")
-
-            _diag_log("new font: before workspace.hasPackage()")
-            package_already_registered = workspace.hasPackage(target_package)
-            _diag_log("new font: workspace.hasPackage() returned", package_already_registered)
-
-            if not package_already_registered:
-                _diag_log("new font: before workspace.addPackage()")
-                workspace.addPackage(target_package)
-                _diag_log("new font: workspace.addPackage() returned")
-
-            _diag_log("new font: before setting workspace.currentPackage")
-            workspace.currentPackage = target_package
-            _diag_log("new font: workspace.currentPackage set")
-
-            _diag_log("new font: before processing Qt events")
-            self._process_events()
-            _diag_log("new font: process events completed")
-
-            _diag_log("new font: before reading workspace.currentPackage")
-            active_package = _member_value(workspace, "currentPackage", None)
-            _diag_log("new font: workspace.currentPackage read",
-                      type(active_package).__name__ if active_package is not None else "None")
-
-            _diag_log("new font: before fl.CurrentFont()")
-            active_font = fl.CurrentFont()
-            _diag_log("new font: fl.CurrentFont() returned",
-                      type(active_font).__name__ if active_font is not None else "None")
-
-            if active_package is None or active_font is None:
-                raise RuntimeError("FontLab did not activate the cloned font.")
-
-            active_id = _member_value(active_package, "id", None)
-            target_id = _member_value(target_package, "id", None)
-            _diag_log("new font: active and target package IDs",
-                      "active=%s; target=%s; source=%s" % (active_id, target_id, source_id))
-
-            if target_id not in (None, 0, "") and active_id not in (None, 0, ""):
-                if int(target_id) != int(active_id):
-                    raise RuntimeError(
-                        "FontLab activated a different package than the cloned document."
-                    )
-            if source_id not in (None, 0, "") and active_id not in (None, 0, ""):
-                if int(source_id) == int(active_id):
-                    raise RuntimeError(
-                        "FontLab still reports the source package as active; "
-                        "the copy was not modified."
-                    )
-
-            # Glyph completeness was verified on the independent package before
-            # registration. Confirming package identity avoids a second native
-            # traversal of the 876-glyph FontGate table.
-            _diag_log("new font: active package identity verified")
-            target_package = active_package
-            _STROKELAB_RETAINED_FONT_PACKAGES.append((target_package, target_font_owner))
-            _diag_log("new font: retained package and FontGate owner",
-                      "retained=%d" % len(_STROKELAB_RETAINED_FONT_PACKAGES))
-
-            _diag_log("new font: before initial post-activation progress update")
-            self._set_batch_progress(
-                0, total,
-                "Копия создана. Перенос слоя «%s» в мастер «%s»." %
-                (source_layer_name, self.store.layer_name)
-            )
-            _diag_log("new font: initial post-activation progress update returned")
-
-            _diag_log("new font: entering glyph transfer loop", "count=%d; first=%s" %
-                      (len(names), names[0] if names else "<none>"))
-            for index, name in enumerate(names):
-                if self._batch_cancel_requested:
-                    cancelled = True
+            # The native command normally creates the copy immediately. Process
+            # pending Qt events and identify the new workspace package by ID.
+            for event_pass in range(4):
+                self._process_events()
+                current_packages = _workspace_packages(workspace)
+                new_packages = [
+                    package for package in current_packages
+                    if _package_id(package) is not None and
+                    _package_id(package) not in existing_ids
+                ]
+                if new_packages:
                     break
 
-                if index == 0:
-                    _diag_log("new font: first glyph iteration entered", name)
-                    _diag_log("new font: before first glyph progress update")
-                self._set_batch_progress(
-                    index, total,
-                    "Новый шрифт: глиф %d / %d — %s: перенос геометрии" %
-                    (index + 1, total, name)
+            current_package = _member_value(workspace, "currentPackage", None)
+            current_id = _package_id(current_package)
+            if current_package is not None and current_id not in (None, source_id):
+                target_package = current_package
+            elif len(new_packages) == 1:
+                target_package = new_packages[0]
+            elif len(new_packages) > 1:
+                raise RuntimeError(
+                    "Duplicate Fonts created %d new packages; cannot safely select one." %
+                    len(new_packages)
                 )
-                if index == 0:
-                    _diag_log("new font: first glyph progress update returned")
-                try:
-                    if index == 0:
-                        _diag_log("new font: before first _replace_master_outlines call", name)
-                    transferred = self._replace_master_outlines(
-                        target_package, name, source_layer_name,
-                        "StrokeLab: перенос контуров в новый шрифт"
-                    )
-                    if index == 0:
-                        _diag_log("new font: first _replace_master_outlines returned",
-                                  "None" if transferred is None else transferred)
-                    if transferred is None:
-                        no_geometry += 1
-                    else:
-                        changed += 1
-                    processed += 1
-                except Exception as ex:
-                    _diag_log("new font: glyph transfer exception",
-                              "%s | %s: %s" % (name, type(ex).__name__, ex))
-                    # Preserve the prepared service layers on failure. They
-                    # are the recovery source if a glyph transfer is rejected.
-                    _diag_log("new font: helper layers preserved after transfer failure",
-                              name)
-                    failed.append(
-                        "%s: %s: %s" % (name, type(ex).__name__, ex)
-                    )
-                    processed += 1
-                    skipped += 1
 
-                self._set_batch_progress(
-                    processed, total,
-                    "Новый шрифт: %d / %d — перенесено: %d, без геометрии: %d, ошибок: %d" %
-                    (processed, total, changed, no_geometry, len(failed))
+            if target_package is None:
+                package_report = [
+                    "%s:%s" % (
+                        _package_id(package),
+                        _member_value(package, "name", "")
+                    )
+                    for package in current_packages
+                ]
+                _diag_log("duplicate fonts: no new package detected", package_report)
+                raise RuntimeError(
+                    "Duplicate Fonts was triggered, but FontLab did not expose a new "
+                    "font document in the workspace. No layer was removed."
                 )
-                if processed % 20 == 0:
-                    gc.collect()
+
+            target_id = _package_id(target_package)
+            if source_id is not None and target_id == source_id:
+                raise RuntimeError(
+                    "FontLab still reports the source document as active; "
+                    "refusing to remove anything."
+                )
+
+            _diag_log(
+                "duplicate fonts: new package identified",
+                "id=%s; name=%s" %
+                (target_id, _member_value(target_package, "name", ""))
+            )
+
+            if current_id != target_id:
+                workspace.currentPackage = target_package
+                self._process_events()
+
+            # Locate the exact source-master layer in the duplicate. First scan
+            # all glyphs and collect handles; then perform one native batch edit.
+            affected = []
+            for name in names:
+                glyph = target_package.findName(name)
+                if glyph is None:
+                    raise RuntimeError(
+                        "Duplicated font is missing glyph %s; nothing was deleted." % name
+                    )
+                layer = glyph.findLayer(source_master_name)
+                if layer:
+                    affected.append((name, glyph, layer))
+                else:
+                    missing += 1
+
+            if not affected:
+                raise RuntimeError(
+                    "The duplicate contains no layer named «%s». "
+                    "Nothing was deleted." % source_master_name
+                )
+
+            _diag_log(
+                "duplicate fonts: layer removal prepared",
+                "layer=%s; found=%d; absent=%d; glyphs=%d" %
+                (source_master_name, len(affected), missing, total)
+            )
+
+            change_title = "StrokeLab: удалить слой %s во всех глифах" % source_master_name
+            change_glyphs = [glyph for _name, glyph, _layer in affected]
+            fl.flItems.notifyChangesApplied(change_title, change_glyphs)
+            notify_started = True
+
+            for index, (name, glyph, layer) in enumerate(affected):
                 if self._batch_cancel_requested:
-                    cancelled = True
-                    break
+                    raise RuntimeError(
+                        "Layer removal was cancelled after %d glyphs." % removed
+                    )
+                failed_glyph = name
+                glyph.removeLayer(layer)
+                if glyph.findLayer(source_master_name):
+                    raise RuntimeError(
+                        "FontLab did not remove layer %s from glyph %s." %
+                        (source_master_name, name)
+                    )
+                removed += 1
+                processed += 1
+
+                if processed == 1 or processed % 20 == 0 or processed == len(affected):
+                    self._set_batch_progress(
+                        processed, len(affected),
+                        "Удаление слоя «%s»: %d / %d глифов" %
+                        (source_master_name, processed, len(affected))
+                    )
 
             try:
-                fl.Update(_member_value(target_package, "fgPackage", None))
-            except Exception:
-                pass
+                fl.Update(target_package)
+            except Exception as ex:
+                _diag_log("duplicate fonts: fl.Update(package) failed", ex)
             try:
                 fl.flItems.notifyPackageUpdated(target_package)
-            except Exception:
-                pass
+            except Exception as ex:
+                _diag_log("duplicate fonts: notifyPackageUpdated failed", ex)
 
-        except Exception:
-            # Setup failure: switch back to the source document when possible.
-            if processed == 0 and workspace is not None:
-                try:
-                    workspace.currentPackage = source_package
-                    self._process_events()
-                except Exception:
-                    pass
-            raise
+            # Final global verification: no glyph in the copy may still carry
+            # the removed layer. This does not inspect or modify master metadata.
+            leftovers = []
+            for name in names:
+                glyph = target_package.findName(name)
+                if glyph is not None and glyph.findLayer(source_master_name):
+                    leftovers.append(name)
+                    if len(leftovers) >= 20:
+                        break
+            if leftovers:
+                raise RuntimeError(
+                    "Layer %s remains in duplicated glyphs: %s" %
+                    (source_master_name, ", ".join(leftovers))
+                )
+
+            _diag_log(
+                "duplicate fonts: layer removal verified",
+                "removed=%d; absent_before=%d; total=%d" %
+                (removed, missing, total)
+            )
+
+        except Exception as ex:
+            _diag_log(
+                "duplicate fonts: operation failed",
+                "%s: %s; removed=%d; last_glyph=%s" %
+                (type(ex).__name__, ex, removed, failed_glyph)
+            )
+            self.info.setPlainText(
+                "Ошибка создания/обработки копии:\n"
+                "%s: %s\n\n"
+                "Исходный шрифт не изменялся.\n"
+                "Новая копия могла остаться открытой с частичным результатом." %
+                (type(ex).__name__, ex)
+            )
+            self._set_batch_progress(
+                processed, max(1, len(names)),
+                "ОШИБКА — удалено %d слоёв, последний глиф: %s" %
+                (removed, failed_glyph or "не начат")
+            )
+            return
         finally:
-            self.raw, self.analysis, self.current_name = old_state[0], old_state[1], old_state[2]
-            self.predicted, self.axes = old_state[3], old_state[4]
-            self.preview.set_data(self.raw, self.analysis, self.predicted, self.axes)
+            if notify_started:
+                try:
+                    fl.flItems.notifyChangesApplied(change_title, change_glyphs)
+                except Exception as ex:
+                    _diag_log("duplicate fonts: final notifyChangesApplied failed", ex)
             self._set_batch_controls(False)
-            gc.collect()
 
         elapsed = max(0.0, time.perf_counter() - started)
         minutes, seconds = int(elapsed // 60), int(elapsed % 60)
+        copy_name = str(_member_value(target_package, "name", "") or "")
         summary = [
-            title,
-            "Создана независимая копия документа FontLab.",
-            "Исходный мастер: %s" % self.store.layer_name,
-            "Источник контуров: %s" % source_layer_name,
+            "Создана копия штатной командой FontLab Duplicate Fonts.",
+            "Копия: %s" % (copy_name or "новый документ"),
+            "Исходный документ: %s" % str(self.store.title),
+            "Удалённый слой: %s" % source_master_name,
+            "Удалено в глифах: %d" % removed,
+            "Глифов без такого слоя: %d" % missing,
             "Всего глифов: %d" % total,
-            "Глифов с подготовленным слоем: %d из %d" % (prepared, total),
-            "Обработано: %d" % processed,
-            "Контуры перенесены в мастер: %d" % changed,
-            "Без подготовленной геометрии (оставлены исходными): %d" % no_geometry,
-            "Пропущено/ошибок: %d" % skipped,
             "Время: %02d:%02d" % (minutes, seconds),
+            "",
+            "ГОТОВО — исходный шрифт не изменён.",
+            "Мастера и их названия пока не изменялись.",
         ]
-        if failed:
-            summary.append("")
-            summary.append("Первые ошибки:")
-            summary.extend(failed[:30])
-            if len(failed) > 30:
-                summary.append("… и ещё %d" % (len(failed) - 30))
-        if cancelled:
-            summary.extend([
-                "",
-                "ОБРАБОТКА ОСТАНОВЛЕНА. Новый шрифт содержит частичный результат."
-            ])
-            self._set_batch_progress(
-                processed, total,
-                "ОСТАНОВЛЕНО — новый документ открыт; обработано %d / %d." %
-                (processed, total)
-            )
-        elif failed:
-            summary.extend([
-                "",
-                "ЧАСТИЧНО — копия открыта, но часть контуров не перенесена.",
-                "Слои StrokeLab Thin/Axes сохранены в копии для восстановления.",
-                "Не считайте результат готовым шрифтом до проверки списка ошибок."
-            ])
-            self._set_batch_progress(
-                total, total,
-                "КОПИЯ ОТКРЫТА С ОШИБКАМИ — перенесено %d из %d." % (changed, total)
-            )
-        else:
-            summary.extend([
-                "",
-                "ГОТОВО — новый шрифт открыт в FontLab и выбран активным.",
-                "Сохраните его через Save Font As (Ctrl+Shift+S) в формате VFC или VFJ.",
-                "Не используйте обычный Ctrl+S до первого Save As: копия может наследовать путь исходного файла."
-            ])
-            self._set_batch_progress(
-                total, total,
-                "ГОТОВО — новый шрифт создан. Сохраните его через Ctrl+Shift+S."
-            )
         self.info.setPlainText("\n".join(summary))
+        self._set_batch_progress(
+            total, total,
+            "ГОТОВО — копия создана, слой «%s» удалён." % source_master_name
+        )
 
         try:
-            if cancelled or failed:
-                message_heading = "Обработка остановлена.\n" if cancelled else "Копия создана с ошибками.\n"
-                message_tail = (
-                    "Новый документ содержит частичный результат. "
-                    "Слои StrokeLab сохранены для восстановления."
-                )
-            else:
-                message_heading = "Новый шрифт создан.\n"
-                message_tail = (
-                    "Новый документ активен. Сохраните его через Save Font As (Ctrl+Shift+S) "
-                    "в формате VFC или VFJ. Не нажимайте обычный Ctrl+S до первого Save As."
-                )
-            message = (
-                message_heading +
-                "Контуры перенесены у %d из %d глифов.\n" % (changed, total) +
-                "Ошибок/пропусков: %d.\n\n" % skipped +
-                message_tail
+            QtGui.QMessageBox.information(
+                self,
+                "Копия шрифта создана",
+                "FontLab создал копию штатной командой.\n"
+                "Слой «%s» удалён в %d глифах из %d.\n\n"
+                "Исходный шрифт не изменён.\n"
+                "Мастера пока не изменялись." %
+                (source_master_name, removed, total)
             )
-            QtGui.QMessageBox.information(self, title, message)
         except Exception:
             pass
 
