@@ -1075,17 +1075,6 @@ class StrokeLabDialog(QtGui.QDialog):
                         self.raw = raw
                         self.analysis = result
                         self.current_name = name
-                        self.predicted = (
-                            glyph_contours(
-                                result,
-                                ExportOptions(
-                                    mode="thin",
-                                    thin_ratio=self.profiles[result.glyph_class].thin_ratio,
-                                    use_pathops=False
-                                )
-                            ) if mode == "axes" else paths
-                        )
-                        self.axes = glyph_centerline_paths(result)
 
                         self._set_batch_progress(
                             index, total,
