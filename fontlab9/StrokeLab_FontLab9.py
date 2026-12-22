@@ -1226,7 +1226,7 @@ class StrokeLabDialog(QtGui.QDialog):
         page_layout.addWidget(scroll)
         return page
 
-    def _save_profile_values(self):
+    def _save_parameters(self):
         """Commit every visible control into the single shared Params instance."""
         saved_values = {}
         for item in fields(Params):
@@ -1311,7 +1311,7 @@ class StrokeLabDialog(QtGui.QDialog):
 
     def analyze_current(self):
         try:
-            self._save_profile_values()
+            self._save_parameters()
             name = self._glyph_name()
             raw, result = self._analyze_glyph(name)
             prm = self.params
@@ -1391,7 +1391,7 @@ class StrokeLabDialog(QtGui.QDialog):
             if not self.analyze_current():
                 return
         if save_profile_values:
-            self._save_profile_values()
+            self._save_parameters()
         package = self.store.package
         glyph = package.findName(self.current_name)
         if not glyph:
@@ -1650,7 +1650,7 @@ class StrokeLabDialog(QtGui.QDialog):
 
     def _create_layers_for_all_glyphs(self, mode):
         """Generate Thin or Axes layers for every supported glyph in the selected master."""
-        self._save_profile_values()
+        self._save_parameters()
         if mode == "thin":
             layer_name = "StrokeLab Thin"
             title = "StrokeLab: пакетное создание Thin"
@@ -2464,7 +2464,7 @@ class StrokeLabDialog(QtGui.QDialog):
             )
 
     def create_thin_layer(self):
-        self._save_profile_values()
+        self._save_parameters()
         if not self.analyze_current():
             return
         try:
@@ -2481,7 +2481,7 @@ class StrokeLabDialog(QtGui.QDialog):
             self.info.setPlainText("Ошибка записи StrokeLab Thin:\n%s: %s" % (type(ex).__name__, ex))
 
     def create_axes_layer(self):
-        self._save_profile_values()
+        self._save_parameters()
         if not self.analyze_current():
             return
         try:
