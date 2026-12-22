@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.22"
+BUILD_ID = "2026-12-22.23"
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
 _DIAG_LOG_PATH = os.path.join(
@@ -233,6 +233,45 @@ def _clone_font_package(source_package, purpose):
             candidate.update()
         except Exception:
             pass
+
+        # Restore master names through the FontLab package API: fgFont.copyFrom
+        # can leave the new wrapper with its default master name, usually Regular.
+        candidate_masters = [str(v) for v in
+                             list(_member_value(candidate, "masters", []) or [])]
+        if not candidate_masters:
+            candidate_masters = [str(v) for v in
+                                 list(_member_value(candidate, "fontLayerOrder", []) or [])]
+
+        _diag_log("copyFrom fallback: before master-name reconciliation",
+                  "source=%s; copy=%s" % (source_masters, candidate_masters))
+
+        if source_masters and len(candidate_masters) == len(source_masters):
+            for copied_name, source_name in zip(candidate_masters, source_masters):
+                if copied_name != source_name:
+                    rename_master = getattr(candidate, "renameMaster", None)
+                    if not callable(rename_master):
+                        raise RuntimeError(
+                            "FontLab cannot rename copied master %s to %s: "
+                            "renameMaster is unavailable." % (copied_name, source_name)
+                        )
+                    _diag_log("copyFrom fallback: renaming master",
+                              "%s -> %s" % (copied_name, source_name))
+                    rename_result = rename_master(copied_name, source_name)
+                    _diag_log("copyFrom fallback: renameMaster returned", rename_result)
+            try:
+                candidate.setMaster(source_masters[0])
+            except Exception as ex:
+                _diag_log("copyFrom fallback: setMaster after rename failed", ex)
+            candidate.update()
+            candidate_masters = [str(v) for v in
+                                 list(_member_value(candidate, "masters", []) or [])]
+            if not candidate_masters:
+                candidate_masters = [str(v) for v in
+                                     list(_member_value(candidate, "fontLayerOrder", []) or [])]
+            _diag_log("copyFrom fallback: masters after rename", candidate_masters)
+        elif source_masters:
+            _diag_log("copyFrom fallback: cannot map masters due to count mismatch",
+                      "source=%s; copy=%s" % (source_masters, candidate_masters))
 
         candidate = validate(
             candidate,
