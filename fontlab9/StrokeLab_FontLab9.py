@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.18"
+BUILD_ID = "2026-12-22.19"
 
 # The native script intentionally has no boolean-path dependency.
 HAVE_PATHOPS = False
@@ -45,91 +45,131 @@ def _member_value(obj, name, default=None):
 
 
 def _clone_font_package(source_package, purpose):
-    """Create and validate an independent FontLab package clone.
+    """Create an independent FontLab package using explicit copy APIs.
 
-    FontLab 9 exposes both the inherited instance clone() and the static
-    flPackage.cloneObject(flObject) API. Some builds return None from the
-    former for an open package, so try cloneObject first and keep clone()
-    as a compatibility fallback.
+    In some FontLab 9 builds, the generic flObject.clone()/cloneObject()
+    bindings return None even for valid objects. Use package.assignData()
+    first, then fgFont.copyFrom() as a fallback.
     """
     errors = []
-    clone_calls = []
-
-    try:
-        clone_object_method = getattr(fl.flPackage, "cloneObject", None)
-        if callable(clone_object_method):
-            clone_calls.append(("flPackage.cloneObject", lambda: clone_object_method(source_package)))
-    except Exception as ex:
-        errors.append("resolve flPackage.cloneObject: %s" % ex)
-
-    try:
-        instance_clone = getattr(source_package, "clone", None)
-        if callable(instance_clone):
-            clone_calls.append(("source_package.clone()", instance_clone))
-    except Exception as ex:
-        errors.append("resolve source_package.clone(): %s" % ex)
-
     source_id = _member_value(source_package, "id", None)
     source_font = _member_value(source_package, "fgPackage", None)
-    source_names = set()
-    if source_font is not None:
-        try:
-            source_names = set(str(name) for name in
-                               list(_member_value(source_font, "keys", []) or []))
-        except Exception as ex:
-            errors.append("read source glyph names: %s" % ex)
+    if source_font is None:
+        raise RuntimeError("Source FontLab package has no fgPackage.")
 
-    for method_name, clone_call in clone_calls:
-        try:
-            cloned_object = clone_call()
-            if cloned_object is None:
-                errors.append("%s returned None" % method_name)
-                continue
+    try:
+        source_names = set(str(name) for name in list(source_font.keys()))
+    except Exception as ex:
+        raise RuntimeError("Cannot read source glyph names before copy: %s" % ex)
 
+    source_masters = [str(v) for v in
+                      list(_member_value(source_package, "masters", []) or [])]
+    if not source_masters:
+        source_masters = [str(v) for v in
+                          list(_member_value(source_package, "fontLayerOrder", []) or [])]
+
+    def validate(candidate, method_name):
+        if candidate is None:
+            raise RuntimeError("%s produced None" % method_name)
+
+        candidate_id = _member_value(candidate, "id", None)
+        if source_id not in (None, 0, "") and candidate_id not in (None, 0, ""):
+            if int(source_id) == int(candidate_id):
+                raise RuntimeError("%s returned the source package, not a copy" % method_name)
+
+        candidate_font = _member_value(candidate, "fgPackage", None)
+        if candidate_font is None:
+            raise RuntimeError("%s produced a package without fgPackage" % method_name)
+
+        candidate_names = set(str(name) for name in list(candidate_font.keys()))
+        if candidate_names != source_names:
+            raise RuntimeError(
+                "%s produced an incomplete glyph set (source %d, copy %d)" %
+                (method_name, len(source_names), len(candidate_names))
+            )
+
+        candidate_masters = [str(v) for v in
+                             list(_member_value(candidate, "masters", []) or [])]
+        if not candidate_masters:
+            candidate_masters = [str(v) for v in
+                                 list(_member_value(candidate, "fontLayerOrder", []) or [])]
+        if source_masters and candidate_masters != source_masters:
+            raise RuntimeError(
+                "%s did not preserve masters/order (source=%s, copy=%s)" %
+                (method_name, source_masters, candidate_masters)
+            )
+
+        # Verify a representative glyph carries the complete layer list.
+        if source_names:
+            sample_name = sorted(source_names)[0]
+            source_glyph = source_package.findName(sample_name)
+            candidate_glyph = candidate.findName(sample_name)
+            if source_glyph is None or candidate_glyph is None:
+                raise RuntimeError("%s lost representative glyph %s" %
+                                   (method_name, sample_name))
+            source_layers = [str(_member_value(layer, "name", "")) for layer in
+                             list(_member_value(source_glyph, "layers", []) or [])]
+            candidate_layers = [str(_member_value(layer, "name", "")) for layer in
+                                list(_member_value(candidate_glyph, "layers", []) or [])]
+            if source_layers and candidate_layers != source_layers:
+                raise RuntimeError(
+                    "%s did not preserve glyph layers for %s (source=%s, copy=%s)" %
+                    (method_name, sample_name, source_layers, candidate_layers)
+                )
+        return candidate
+
+    # Preferred: allocate a new editor package, then copy the full package data.
+    try:
+        new_package = fl.flPackage()
+        if new_package is None:
+            raise RuntimeError("fl.flPackage() returned None")
+        assign_data = getattr(new_package, "assignData", None)
+        if not callable(assign_data):
+            raise RuntimeError("flPackage.assignData is not available")
+        assign_data(source_package)
+        new_package.update()
+        candidate = validate(new_package, "flPackage().assignData(source_package)")
+        return candidate
+    except Exception as ex:
+        errors.append("flPackage().assignData: %s: %s" %
+                      (type(ex).__name__, ex))
+
+    # Fallback: FontGate documents copyFrom() as a complete data+glyph copy.
+    try:
+        new_font = fl.fgFont()
+        if new_font is None:
+            raise RuntimeError("fl.fgFont() returned None")
+        copy_from = getattr(new_font, "copyFrom", None)
+        if not callable(copy_from):
+            raise RuntimeError("fgFont.copyFrom is not available")
+        copy_from(source_font)
+        new_font.update()
+        candidate = fl.flPackage(new_font)
+        candidate = validate(candidate, "fgFont().copyFrom(source_fgFont)")
+        # Restore package-level editor metadata not owned by fgFont.
+        for field_name in (
+            "name", "masters", "fontLayerOrder", "master", "defaultMaster",
+            "axes", "instances", "variationPackages", "packageLib", "masterLib",
+            "ascender_value", "descender_value", "xHeight_value", "capsHeight_value",
+            "italicAngle_value", "underlinePosition_value", "underlineThickness_value",
+            "versionMajor", "versionMinor", "weight", "width", "psn", "sgn", "tfn"
+        ):
             try:
-                cloned_package = fl.flPackage(cloned_object)
-            except Exception as wrap_error:
-                errors.append("%s returned an object that flPackage() cannot wrap: %s" %
-                              (method_name, wrap_error))
-                continue
-
-            clone_id = _member_value(cloned_package, "id", None)
-            if source_id not in (None, 0, "") and clone_id not in (None, 0, ""):
-                if int(source_id) == int(clone_id):
-                    errors.append("%s returned the source package, not an independent clone" %
-                                  method_name)
-                    continue
-
-            clone_font = _member_value(cloned_package, "fgPackage", None)
-            if clone_font is None:
-                errors.append("%s produced a package without fgPackage" % method_name)
-                continue
-
-            if source_names:
-                try:
-                    clone_names = set(str(name) for name in
-                                      list(_member_value(clone_font, "keys", []) or []))
-                except Exception as ex:
-                    errors.append("%s: cannot read cloned glyph names: %s" %
-                                  (method_name, ex))
-                    continue
-                if clone_names != source_names:
-                    errors.append(
-                        "%s returned an incomplete glyph set (source %d, clone %d)" %
-                        (method_name, len(source_names), len(clone_names))
-                    )
-                    continue
-
-            return cloned_package
-        except Exception as ex:
-            errors.append("%s raised %s: %s" %
-                          (method_name, type(ex).__name__, ex))
+                value = _member_value(source_package, field_name, None)
+                if value is not None:
+                    setattr(candidate, field_name, value)
+            except Exception:
+                pass
+        candidate.update()
+        candidate = validate(candidate, "fgFont().copyFrom(source_fgFont), metadata")
+        return candidate
+    except Exception as ex:
+        errors.append("fgFont().copyFrom: %s: %s" % (type(ex).__name__, ex))
 
     raise RuntimeError(
         "FontLab could not create a valid independent copy for %s. Attempts: %s" %
-        (purpose, "; ".join(errors) if errors else "no clone API was available")
+        (purpose, "; ".join(errors))
     )
-
 
 def _qt_transform_point(point, transform):
     """Map contour-local coordinates through a Qt-like affine transform."""
