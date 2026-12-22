@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.42"
+BUILD_ID = "2026-12-22.43"
 STROKELAB_PANEL_ID = 1398037570
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
@@ -970,12 +970,10 @@ class StrokeLabPreview(QtGui.QWidget):
         painter.end()
 
 
-class StrokeLabDialog(fl.YPanelWidget):
-    def __init__(self):
-        super(StrokeLabDialog, self).__init__(STROKELAB_PANEL_ID)
-        self.title = "StrokeLab"
-        self.defaultEdge = 2
-        self.minimumPanelSize = QtCore.QSize(680, 480)
+class StrokeLabDialog(QtGui.QWidget):
+    """Ordinary Qt content widget hosted inside FontLab's native YPanelWidget."""
+    def __init__(self, parent=None):
+        super(StrokeLabDialog, self).__init__(parent)
         self.store = FontStore()
         self.profiles = {"straight": Params(), "curved": Params()}
         self.profiles["straight"].remove_overlaps = False
@@ -2460,28 +2458,46 @@ try:
 except NameError:
     _STROKELAB_DIALOG = None
 
+try:
+    _STROKELAB_PANEL
+except NameError:
+    _STROKELAB_PANEL = None
+
 
 def run_strokelab():
-    global _STROKELAB_DIALOG
+    global _STROKELAB_DIALOG, _STROKELAB_PANEL
     try:
         panel_manager = fl.PanelManager()
 
-        # Reuse the Python-side panel instance when the script is run again.
-        # This FontLab build does not expose findPanelWidget() in PythonQt.
-        if _STROKELAB_DIALOG is not None:
+        # The YPanelWidget binding has no Python constructor in this FontLab
+        # build. FontLab creates the native panel container through CreatePanel;
+        # the script's ordinary QWidget becomes its content.
+        if _STROKELAB_PANEL is not None and _STROKELAB_DIALOG is not None:
             try:
-                panel_manager.activatePanel(_STROKELAB_DIALOG)
-                return _STROKELAB_DIALOG
+                panel_manager.activatePanel(_STROKELAB_PANEL)
+                return _STROKELAB_PANEL
             except Exception:
-                # A stale instance from an older script build may still be a
-                # QDialog rather than a registered YPanelWidget.
                 _STROKELAB_DIALOG = None
+                _STROKELAB_PANEL = None
 
-        _STROKELAB_DIALOG = StrokeLabDialog()
-        panel_manager.registerPanel(_STROKELAB_DIALOG)
-        panel_manager.openPanel(_STROKELAB_DIALOG)
-        panel_manager.activatePanel(_STROKELAB_DIALOG)
-        return _STROKELAB_DIALOG
+        _STROKELAB_PANEL = fl.CreatePanel(STROKELAB_PANEL_ID, "StrokeLab")
+        if _STROKELAB_PANEL is None:
+            raise RuntimeError("FontLab CreatePanel() returned None.")
+
+        _STROKELAB_PANEL.title = "StrokeLab"
+        _STROKELAB_PANEL.defaultEdge = 2
+        _STROKELAB_PANEL.minimumPanelSize = QtCore.QSize(680, 480)
+
+        _STROKELAB_DIALOG = StrokeLabDialog(_STROKELAB_PANEL)
+        panel_layout = QtGui.QVBoxLayout(_STROKELAB_PANEL)
+        panel_layout.setContentsMargins(0, 0, 0, 0)
+        panel_layout.setSpacing(0)
+        panel_layout.addWidget(_STROKELAB_DIALOG)
+
+        panel_manager.registerPanel(_STROKELAB_PANEL)
+        panel_manager.openPanel(_STROKELAB_PANEL)
+        panel_manager.activatePanel(_STROKELAB_PANEL)
+        return _STROKELAB_PANEL
     except Exception as ex:
         try:
             QtGui.QMessageBox.critical(None, "StrokeLab", "%s: %s" % (type(ex).__name__, ex))
