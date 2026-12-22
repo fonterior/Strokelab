@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.10"
+BUILD_ID = "2026-12-22.11"
 
 # The native script intentionally has no boolean-path dependency.
 HAVE_PATHOPS = False
@@ -1278,7 +1278,7 @@ class StrokeLabDialog(QtGui.QDialog):
         new_shapes = []
         for shape_index, source_shape in enumerate(replacement_shapes):
             try:
-                cloned_shape = source_shape.clone()
+                cloned_shape = source_shape.cloneTopLevel()
             except Exception as ex:
                 raise RuntimeError(
                     "Cannot clone shape %d from %s for %s: %s" %
@@ -1446,10 +1446,11 @@ class StrokeLabDialog(QtGui.QDialog):
                 self, "Создать новый шрифт?",
                 "Будет создана независимая копия всего документа FontLab.\n"
                 "В мастер-слое «%s» контуры будут заменены геометрией из «%s».\n"
-                "Временный слой «%s» будет удалён из копии.\n"
-                "Исходный шрифт и его слои останутся без изменений.\n\n"
+                "Подготовленная геометрия есть у %d из %d глифов.\n"
+                "Временные слои StrokeLab будут удалены из копии.\n"
+                "Исходный шрифт останется без изменений.\n\n"
                 "Глифы без подготовленной геометрии останутся исходными." %
-                (self.store.layer_name, source_layer_name, source_layer_name),
+                (self.store.layer_name, source_layer_name, prepared, len(names)),
                 QtGui.QMessageBox.Yes | QtGui.QMessageBox.No,
                 QtGui.QMessageBox.No
             )
@@ -1607,6 +1608,7 @@ class StrokeLabDialog(QtGui.QDialog):
             "Исходный мастер: %s" % self.store.layer_name,
             "Источник контуров: %s" % source_layer_name,
             "Всего глифов: %d" % total,
+            "Глифов с подготовленным слоем: %d из %d" % (prepared, total),
             "Обработано: %d" % processed,
             "Контуры перенесены в мастер: %d" % changed,
             "Без подготовленной геометрии (оставлены исходными): %d" % no_geometry,
