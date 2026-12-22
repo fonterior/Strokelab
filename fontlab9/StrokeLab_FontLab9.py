@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.44"
+BUILD_ID = "2026-12-22.45"
 STROKELAB_PANEL_ID = 1398037570
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
@@ -1106,7 +1106,7 @@ class StrokeLabDialog(QtGui.QWidget):
             (self.new_font_thin_button, "clicked", self.create_new_font_thin, "Новый шрифт — Thin"),
             (self.new_font_axes_button, "clicked", self.create_new_font_axes, "Новый шрифт — Axes"),
             (self.cancel_batch_button, "clicked", self.request_batch_cancel, "Остановить обработку"),
-            (self.close_button, "clicked", self.close, "Закрыть"),
+            (self.close_button, "clicked", self.close_panel, "Закрыть"),
         ]
         connection_errors = []
         connected_count = 0
@@ -1127,6 +1127,17 @@ class StrokeLabDialog(QtGui.QWidget):
             startup_text += "\nОшибки подключения сигналов:\n" + "\n".join(connection_errors)
         self.info.setPlainText(startup_text)
         self.preview_current_glyph()
+
+    def close_panel(self):
+        """Hide the native FontLab dock panel, not just its child content widget."""
+        panel_widget = _member_value(self, "parent", None)
+        if panel_widget is not None:
+            try:
+                fl.PanelManager().closePanel(panel_widget)
+                return
+            except Exception:
+                pass
+        self.hide()
 
     def _connect(self, widget, signal, callback, label):
         """Connect a PythonQt signal and verify that a connection was made."""
