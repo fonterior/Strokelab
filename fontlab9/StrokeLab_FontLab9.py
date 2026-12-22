@@ -26,6 +26,8 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
+BUILD_ID = "2026-12-22.3"
+
 # The native script intentionally has no boolean-path dependency.
 HAVE_PATHOPS = False
 pathops = None
@@ -483,7 +485,7 @@ class StrokeLabDialog(QtGui.QDialog):
         self.axes = []
         self.param_widgets = {}
         self._signal_callbacks = []
-        self.setWindowTitle("StrokeLab — FontLab 9")
+        self.setWindowTitle("StrokeLab — FontLab 9 — build " + BUILD_ID)
         self.setMinimumSize(850, 760)
         self.resize(980, 900)
 
@@ -548,7 +550,7 @@ class StrokeLabDialog(QtGui.QDialog):
             "StrokeLab использует геометрию открытого шрифта FontLab.\n"
             "Исходный мастер не изменяется. Результаты записываются в отдельные слои.\n"
             "Составные глифы в этой первой сборке пропускаются с диагностикой.\n"
-            "Подключено кнопок: %d из %d." % (connected_count, len(button_connections))
+            "Сборка: %s. Подключено кнопок: %d из %d." % (BUILD_ID, connected_count, len(button_connections))
         )
         if connection_errors:
             startup_text += "\nОшибки подключения сигналов:\n" + "\n".join(connection_errors)
@@ -5212,6 +5214,24 @@ class ExportOptions:
     use_pathops: bool = True  # объединять наложения (если установлен skia-pathops)
     name_suffix: str = ""  # добавляется к названию шрифта
     keep_unprocessed: bool = True  # глифы без найденных штрихов остаются как в исходном шрифте
+
+    def __init__(self, mode="thin", thin_mode="ratio", thin_ratio=0.4,
+                 thin_abs=40.0, axis_width=10.0, axis_style="ribbon",
+                 fit_tol=0.8, corner_deg=35.0, use_pathops=True,
+                 name_suffix="", keep_unprocessed=True):
+        # Explicit constructor avoids relying on dataclass code generation in
+        # FontLab's embedded PythonQt environment.
+        self.mode = mode
+        self.thin_mode = thin_mode
+        self.thin_ratio = thin_ratio
+        self.thin_abs = thin_abs
+        self.axis_width = axis_width
+        self.axis_style = axis_style
+        self.fit_tol = fit_tol
+        self.corner_deg = corner_deg
+        self.use_pathops = use_pathops
+        self.name_suffix = name_suffix
+        self.keep_unprocessed = keep_unprocessed
 
 
 @dataclass
