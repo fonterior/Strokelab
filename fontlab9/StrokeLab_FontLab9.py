@@ -1277,15 +1277,17 @@ class StrokeLabDialog(QtGui.QDialog):
                 added_shapes.append(new_shape)
 
             readback = list(_member_value(layer, "shapes", []) or [])
-            present_new = 0
+            present_contour_shapes = 0
             for shape in readback:
                 contours = list(_member_value(shape, "contours", []) or [])
-                if contours and any(shape is item for item in added_shapes):
-                    present_new += 1
-            if present_new != len(new_shapes):
+                if contours:
+                    present_contour_shapes += 1
+            expected_before_removal = len(old_outline_shapes) + len(new_shapes)
+            if present_contour_shapes < expected_before_removal:
                 raise RuntimeError(
-                    "FontLab accepted %d of %d replacement shapes for %s." %
-                    (present_new, len(new_shapes), glyph_name)
+                    "FontLab readback found %d contour-bearing shapes; expected at least %d "
+                    "for %s." %
+                    (present_contour_shapes, expected_before_removal, glyph_name)
                 )
 
             for old_shape in old_outline_shapes:
@@ -1363,9 +1365,9 @@ class StrokeLabDialog(QtGui.QDialog):
         try:
             answer = QtGui.QMessageBox.question(
                 self, "Создать новый шрифт?",
-                "Будет создана независимая копия всего документа FontLab.\\n"
-                "В мастер-слое «%s» старые контуры будут заменены на %s.\\n"
-                "Исходный шрифт останется без изменений.\\n\\n"
+                "Будет создана независимая копия всего документа FontLab.\n"
+                "В мастер-слое «%s» старые контуры будут заменены на %s.\n"
+                "Исходный шрифт останется без изменений.\n\n"
                 "Составные и неподдерживаемые глифы останутся исходными." %
                 (self.store.layer_name, "тонкие контуры" if mode == "thin" else "открытые оси"),
                 QtGui.QMessageBox.Yes | QtGui.QMessageBox.No,
@@ -1438,7 +1440,7 @@ class StrokeLabDialog(QtGui.QDialog):
                 raise RuntimeError("FontLab did not activate the new font.")
             active_package = fl.flPackage(active_font)
             active_id = _member_value(active_package, "fgId", None)
-            if source_id is not None and active_id is not None:
+            if source_id not in (None, 0, "") and active_id not in (None, 0, ""):
                 if int(source_id) == int(active_id):
                     raise RuntimeError(
                         "FontLab still reports the source package as active; "
@@ -1589,13 +1591,13 @@ class StrokeLabDialog(QtGui.QDialog):
                 total, total,
                 "ГОТОВО — новый шрифт создан. Сохраните его через Ctrl+Shift+S."
             )
-        self.info.setPlainText("\\n".join(summary))
+        self.info.setPlainText("\n".join(summary))
 
         try:
             message = (
-                ("Обработка остановлена.\\n" if cancelled else "Новый шрифт создан.\\n") +
-                "Заменено глифов: %d из %d.\\n" % (changed, total) +
-                "Ошибок/пропусков: %d.\\n\\n" % skipped +
+                ("Обработка остановлена.\n" if cancelled else "Новый шрифт создан.\n") +
+                "Заменено глифов: %d из %d.\n" % (changed, total) +
+                "Ошибок/пропусков: %d.\n\n" % skipped +
                 ("Новый документ открыт частично; сохраните только если нужен частичный результат."
                  if cancelled else
                  "Новый документ активен. Сохраните его через Save Font As (Ctrl+Shift+S) "
@@ -1611,7 +1613,7 @@ class StrokeLabDialog(QtGui.QDialog):
         except Exception:
             import traceback
             self.info.setPlainText(
-                "Ошибка создания нового Thin-шрифта:\\n" + traceback.format_exc()
+                "Ошибка создания нового Thin-шрифта:\n" + traceback.format_exc()
             )
             self._set_batch_controls(False)
 
@@ -1621,11 +1623,11 @@ class StrokeLabDialog(QtGui.QDialog):
         except Exception:
             import traceback
             self.info.setPlainText(
-                "Ошибка создания нового Axes-шрифта:\\n" + traceback.format_exc()
+                "Ошибка создания нового Axes-шрифта:\n" + traceback.format_exc()
             )
             self._set_batch_controls(False)
 
-    def create_all_thin_layers(self):
+te_all_thin_layers(self):
         try:
             self._create_layers_for_all_glyphs("thin")
         except Exception:
