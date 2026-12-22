@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.39"
+BUILD_ID = "2026-12-22.40"
 STROKELAB_PANEL_ID = 1398037570
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
@@ -1123,7 +1123,7 @@ class StrokeLabDialog(fl.YPanelWidget):
             "StrokeLab использует геометрию открытого шрифта FontLab.\n"
             "Исходный мастер не изменяется. Результаты записываются в отдельные слои.\n"
             "Составные глифы в этой первой сборке пропускаются с диагностикой.\n"
-            "Сборка: %s. Подключено кнопок: %d из %d." % (BUILD_ID, connected_count, len(button_connections))
+            "Сборка: %s. Подключено элементов интерфейса: %d из %d." % (BUILD_ID, connected_count, len(button_connections))
         )
         if connection_errors:
             startup_text += "\nОшибки подключения сигналов:\n" + "\n".join(connection_errors)
@@ -1256,8 +1256,9 @@ class StrokeLabDialog(fl.YPanelWidget):
             self.preview.set_data(raw, None, [], [])
             self.info.setPlainText(
                 "%s\nИсходный контур без осей. Нажмите «Анализировать», "
-                "чтобы построить оси и предсказанный тонкий контур." %
-                self.store.describe(name)
+                "чтобы построить оси и предсказанный тонкий контур.\n"
+                "Сборка: %s." %
+                (self.store.describe(name), BUILD_ID)
             )
         except Exception as ex:
             self.raw = None
@@ -1267,7 +1268,7 @@ class StrokeLabDialog(fl.YPanelWidget):
             self.axes = []
             self.preview.set_data(None, None, [], [])
             self.info.setPlainText(
-                "Не удалось показать глиф %s:\\n%s: %s" %
+                "Не удалось показать глиф %s:\n%s: %s" %
                 (name, type(ex).__name__, ex)
             )
 
