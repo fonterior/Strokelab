@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.16"
+BUILD_ID = "2026-12-22.17"
 
 # The native script intentionally has no boolean-path dependency.
 HAVE_PATHOPS = False
@@ -945,9 +945,33 @@ class StrokeLabDialog(QtGui.QDialog):
                     )
                 attached_contours += 1
 
+            overlap_applied = False
             if attached_contours:
                 layer.addShape(native_shape)
                 created_shapes = 1
+
+                # Match the user's Ctrl+F10 (Contour > Remove Overlap) step.
+                # Run only after every Thin contour has been attached to the
+                # single output element.
+                if closed and layer_name == "StrokeLab Thin":
+                    previous_active_layer = _member_value(glyph, "activeLayer", None)
+                    try:
+                        glyph.activeLayer = layer
+                        package.runActions(
+                            [glyph], ['{"id":"remove_overlap"}'], 0, True
+                        )
+                        overlap_applied = True
+                    except Exception as overlap_error:
+                        raise RuntimeError(
+                            "Thin element was created, but FontLab Remove Overlap "
+                            "(Ctrl+F10) failed: %s" % overlap_error
+                        )
+                    finally:
+                        if not activate and previous_active_layer is not None:
+                            try:
+                                glyph.activeLayer = previous_active_layer
+                            except Exception:
+                                pass
 
             readback = list(_member_value(layer, "shapes", []) or [])
             if len(readback) != created_shapes:
@@ -992,10 +1016,12 @@ class StrokeLabDialog(QtGui.QDialog):
                 self.info.setPlainText(
                     "%s\nГлиф: %s\nСлой: %s (активирован)\nПутей на входе: %d\n"
                     "Сегментов: %d; узлов: %d\nЭлементов: %d; контуров: %d; узлов после чтения: %d\n"
+                    "Remove Overlap (Ctrl+F10): %s\n"
                     "Пропущено путей: %d\nИсходный слой «%s» не изменялся.\n"
                     "Проверьте результат и Undo/Redo в FontLab." %
                     (title, self.current_name, layer_name, len(segment_paths), input_segments,
                      input_nodes, created_shapes, readback_contours, readback_nodes,
+                     ("выполнен" if overlap_applied else "не применялся"),
                      skipped_paths, self.store.layer_name)
                 )
         finally:
