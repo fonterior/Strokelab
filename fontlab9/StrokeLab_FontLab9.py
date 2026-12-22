@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.11"
+BUILD_ID = "2026-12-22.12"
 
 # The native script intentionally has no boolean-path dependency.
 HAVE_PATHOPS = False
@@ -1465,7 +1465,7 @@ class StrokeLabDialog(QtGui.QDialog):
             list(self.predicted), list(self.axes)
         )
         source_package = self.store.package
-        source_id = _member_value(source_package, "fgId", None)
+        source_id = _member_value(source_package, "id", None)
         total = len(names)
         processed = 0
         changed = 0
@@ -1514,7 +1514,7 @@ class StrokeLabDialog(QtGui.QDialog):
             active_font = fl.CurrentFont()
             if active_package is None or active_font is None:
                 raise RuntimeError("FontLab did not activate the cloned font.")
-            active_id = _member_value(active_package, "fgId", None)
+            active_id = _member_value(active_package, "id", None)
             if source_id not in (None, 0, "") and active_id not in (None, 0, ""):
                 if int(source_id) == int(active_id):
                     raise RuntimeError(
