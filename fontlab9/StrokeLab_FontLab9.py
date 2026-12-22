@@ -434,9 +434,12 @@ class StrokeLabPreview(QtGui.QWidget):
         x0, y0, x1, y1 = bbox
         w = max(1.0, x1 - x0)
         h = max(1.0, y1 - y0)
-        sx = max(1.0, (_member_value(self, "width", 420) - 44.0) / w)
-        sy = max(1.0, (_member_value(self, "height", 300) - 44.0) / h)
-        scale = min(sx, sy)
+        # Fit both large and small glyphs into the preview viewport.
+        view_w = max(1.0, float(_member_value(self, "width", 420)) - 36.0)
+        view_h = max(1.0, float(_member_value(self, "height", 300)) - 36.0)
+        sx = view_w / w
+        sy = view_h / h
+        scale = max(0.001, min(sx, sy, 32.0))
         cx, cy = (x0 + x1) * 0.5, (y0 + y1) * 0.5
         painter.save()
         painter.translate(_member_value(self, "width", 420) * 0.5, _member_value(self, "height", 300) * 0.5)
@@ -760,13 +763,36 @@ class StrokeLabDialog(QtGui.QDialog):
                     pass
 
             created_shapes = 0
-            for segments in segment_paths:
+            skipped_paths = 0
+            input_segments = 0
+            input_nodes = 0
+            for path_index, segments in enumerate(segment_paths):
+                input_segments += len(segments or [])
                 nodes = _native_nodes_from_segments(segments, closed)
+                input_nodes += len(nodes)
                 if len(nodes) < (3 if closed else 2):
+                    skipped_paths += 1
                     continue
+
                 native_contour = fl.flContour(nodes, bool(closed))
                 native_shape = fl.flShape()
                 native_shape.addContour(native_contour, False, True)
+
+                # Verify that the contour was attached to the shape. Fall back
+                # to the documented writable contours property if needed.
+                contour_count = int(_member_value(native_shape, "contoursCount", 0) or 0)
+                if contour_count <= 0:
+                    try:
+                        native_shape.contours = [native_contour]
+                    except Exception:
+                        pass
+                    contour_count = int(_member_value(native_shape, "contoursCount", 0) or 0)
+                if contour_count <= 0:
+                    raise RuntimeError(
+                        "FontLab did not attach contour %d to its shape (nodes=%d, closed=%s)." %
+                        (path_index + 1, len(nodes), bool(closed))
+                    )
+
                 layer.addShape(native_shape)
                 created_shapes += 1
 
@@ -776,15 +802,37 @@ class StrokeLabDialog(QtGui.QDialog):
                     "FontLab readback mismatch: created %d shapes, found %d." %
                     (created_shapes, len(readback))
                 )
+
+            readback_contours = 0
+            readback_nodes = 0
+            for shape in readback:
+                readback_contours += int(_member_value(shape, "contoursCount", 0) or 0)
+                shape_contours = list(_member_value(shape, "contours", []) or [])
+                for contour in shape_contours:
+                    contour_nodes = list(_member_value(contour, "nodes", []) or [])
+                    readback_nodes += len(contour_nodes)
+
+            if created_shapes <= 0 or readback_contours <= 0 or readback_nodes <= 0:
+                raise RuntimeError(
+                    "Output layer is empty after FontLab readback: input_paths=%d, "
+                    "segments=%d, nodes=%d, shapes=%d, contours=%d, readback_nodes=%d, "
+                    "skipped_paths=%d. No usable geometry was attached." %
+                    (len(segment_paths), input_segments, input_nodes, created_shapes,
+                     readback_contours, readback_nodes, skipped_paths)
+                )
+
             try:
                 fl.Update(glyph)
             except Exception:
                 pass
             self.info.setPlainText(
-                "%s\nГлиф: %s\nСлой: %s\nДобавлено фигур: %d\n"
-                "Исходный слой «%s» не изменялся.\n"
+                "%s\\nГлиф: %s\\nСлой: %s\\nПутей на входе: %d\\n"
+                "Сегментов: %d; узлов: %d\\nФигур: %d; контуров: %d; узлов после чтения: %d\\n"
+                "Пропущено путей: %d\\nИсходный слой «%s» не изменялся.\\n"
                 "Проверьте результат и Undo/Redo в FontLab." %
-                (title, self.current_name, layer_name, created_shapes, self.store.layer_name)
+                (title, self.current_name, layer_name, len(segment_paths), input_segments,
+                 input_nodes, created_shapes, readback_contours, readback_nodes,
+                 skipped_paths, self.store.layer_name)
             )
         finally:
             if before:
