@@ -765,7 +765,7 @@ class StrokeLabDialog(QtGui.QDialog):
             self.info.setPlainText("Не удалось показать подтверждение перезаписи; слой не изменён.")
             return False
 
-    def _write_layer(self, layer_name, segment_paths, closed, title, ask_overwrite=True, activate=True, save_profile_values=True):
+    def _write_layer(self, layer_name, segment_paths, closed, title, ask_overwrite=True, activate=True, save_profile_values=True, report=True):
         if not self.analysis or not self.current_name:
             if not self.analyze_current():
                 return
@@ -894,15 +894,15 @@ class StrokeLabDialog(QtGui.QDialog):
                 fl.Update(glyph)
             except Exception:
                 pass
-            self.info.setPlainText(
-                "%s\\nГлиф: %s\\nСлой: %s (активирован)\\nПутей на входе: %d\\n"
-                "Сегментов: %d; узлов: %d\\nФигур: %d; контуров: %d; узлов после чтения: %d\\n"
-                "Пропущено путей: %d\\nИсходный слой «%s» не изменялся.\\n"
-                "Проверьте результат и Undo/Redo в FontLab." %
-                (title, self.current_name, layer_name, len(segment_paths), input_segments,
-                 input_nodes, created_shapes, readback_contours, readback_nodes,
-                 skipped_paths, self.store.layer_name)
-            )
+            if report:
+                    "%s\\nГлиф: %s\\nСлой: %s (активирован)\\nПутей на входе: %d\\n"
+                    "Сегментов: %d; узлов: %d\\nФигур: %d; контуров: %d; узлов после чтения: %d\\n"
+                    "Пропущено путей: %d\\nИсходный слой «%s» не изменялся.\\n"
+                    "Проверьте результат и Undo/Redo в FontLab." %
+                    (title, self.current_name, layer_name, len(segment_paths), input_segments,
+                     input_nodes, created_shapes, readback_contours, readback_nodes,
+                     skipped_paths, self.store.layer_name)
+                )
         finally:
             if before:
                 try:
@@ -1093,7 +1093,7 @@ class StrokeLabDialog(QtGui.QDialog):
                         written = self._write_layer(
                             layer_name, paths, closed, title,
                             ask_overwrite=False, activate=False,
-                            save_profile_values=False
+                            save_profile_values=False, report=False
                         )
                         if written:
                             done += 1
