@@ -4422,16 +4422,17 @@ def _widths_on_axis(s: "Stroke", pts: List[Pt]) -> List[float]:
 
 
 def _width_at(s: "Stroke", pt: Pt) -> float:
-    """Толщина в произвольной точке: профиль сначала привязывается к длине оси."""
-    if not s.prof:
+    """Толщина штриха в точке оси: по двум ближайшим измеренным отрезкам A-B."""
+    prof = s.prof
+    if not prof:
         return s.w_mean
-    step = max(1.0, abs(s.w_mean) / 8.0)
-    pts = _axis_samples(s, step)
-    if not pts:
-        return s.w_mean
-    widths = _widths_on_axis(s, pts)
-    idx = min(range(len(pts)), key=lambda i: (pts[i][0] - pt[0]) ** 2 + (pts[i][1] - pt[1]) ** 2)
-    return widths[idx]
+    best = sorted(prof, key=lambda m: (m[0][0] - pt[0]) ** 2 + (m[0][1] - pt[1]) ** 2)[:2]
+    if len(best) == 1:
+        return best[0][1]
+    d0, d1 = dist(best[0][0], pt), dist(best[1][0], pt)
+    if d0 + d1 < 1e-9:
+        return best[0][1]
+    return (best[0][1] * d1 + best[1][1] * d0) / (d0 + d1)
 
 
 def _seg_ray(p: Pt, d: Pt, a: Pt, b: Pt) -> Optional[Tuple[float, float]]:
