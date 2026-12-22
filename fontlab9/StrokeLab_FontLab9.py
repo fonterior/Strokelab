@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.36"
+BUILD_ID = "2026-12-22.37"
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
 _DIAG_LOG_PATH = os.path.join(
@@ -191,55 +191,6 @@ def _package_id(package):
         return int(value)
     except Exception:
         return None
-
-
-def _workspace_open_packages():
-    """Return all open fonts as typed flPackage wrappers via FontLab's public module API.
-
-    fl.AllFonts() exposes the open FontGate fonts; fl.flPackage(fg_font)
-    converts each one to the model wrapper used by glyph/layer editing APIs.
-    This avoids the version-sensitive PythonQt conversion of workspace.packages()
-    and avoids treating signedObjects keys as package IDs.
-    """
-    all_fonts = getattr(fl, "AllFonts", None)
-    if not callable(all_fonts):
-        raise RuntimeError("FontLab fl.AllFonts() API is unavailable.")
-
-    raw_fonts = all_fonts()
-    try:
-        raw_fonts = list(raw_fonts or [])
-    except Exception as ex:
-        raise RuntimeError("Cannot enumerate fl.AllFonts(): %s" % ex)
-
-    packages = []
-    errors = []
-    seen_ids = set()
-    for index, font_owner in enumerate(raw_fonts):
-        if font_owner is None:
-            continue
-        try:
-            package = fl.flPackage(font_owner)
-            if package is None:
-                raise RuntimeError("fl.flPackage() returned None")
-            package_id = _package_id(package)
-            if package_id is None:
-                raise RuntimeError("flPackage wrapper has no readable numeric ID")
-            if package_id in seen_ids:
-                continue
-            seen_ids.add(package_id)
-            packages.append(package)
-        except Exception as ex:
-            errors.append("%d:%s:%s" %
-                          (index, type(font_owner).__name__, ex))
-    return packages, len(raw_fonts), errors
-
-
-def _package_glyph_names(package):
-    """Read the full glyph-name set from a typed flPackage wrapper."""
-    font_owner = _member_value(package, "fgPackage", None)
-    if font_owner is None:
-        raise RuntimeError("flPackage has no fgPackage owner")
-    return set(str(name) for name in list(font_owner.keys()))
 
 
 def _clone_font_package(source_package, purpose, return_font_owner=False):
@@ -2083,28 +2034,21 @@ class StrokeLabDialog(QtGui.QDialog):
 
         # Resolve the actual native UI command before asking the user to proceed.
         control, control_kind, control_description = _duplicate_fonts_ui_control()
-        workspace = fl.flWorkspace.instance()
-        if workspace is None:
-            raise RuntimeError("FontLab workspace is unavailable.")
-
         source_id = _package_id(source_package)
         source_name = str(_member_value(source_package, "name", "") or "")
-        existing_packages, existing_font_count, baseline_errors = _workspace_open_packages()
-        existing_package_ids = set(
-            package_id for package_id in
-            (_package_id(package) for package in existing_packages)
-            if package_id is not None
-        )
-        if source_id is not None and source_id not in existing_package_ids:
+        all_fonts = getattr(fl, "AllFonts", None)
+        set_current_font = getattr(fl, "SetCurrentFont", None)
+        current_font = getattr(fl, "CurrentFont", None)
+        if not callable(all_fonts) or not callable(set_current_font) or not callable(current_font):
             raise RuntimeError(
-                "The source font is missing from fl.AllFonts(); "
-                "cannot safely identify a duplicate."
+                "FontLab AllFonts(), SetCurrentFont(), or CurrentFont() is unavailable."
             )
+        initial_fonts = list(all_fonts() or [])
+        initial_font_count = len(initial_fonts)
         _diag_log(
             "duplicate fonts: source package captured",
-            "id=%s; name=%s; all_fonts=%d; packages=%d; wrapper_errors=%s" %
-            (source_id, source_name, existing_font_count,
-             len(existing_package_ids), baseline_errors[:10])
+            "id=%s; name=%s; open_fonts=%d" %
+            (source_id, source_name, initial_font_count)
         )
 
         try:
@@ -2165,123 +2109,56 @@ class StrokeLabDialog(QtGui.QDialog):
                     "Duplicate Fonts UI control has neither trigger() nor click()."
                 )
 
-            # Duplicate Fonts may leave the source active. Discover the new
-            # document through fl.AllFonts(), then wrap each FontGate font as
-            # flPackage. The signedObjects registry is intentionally not used:
-            # its keys are object IDs, not a reliable package-ID enumeration.
+            # Duplicate Fonts adds the new item at the bottom of the open-font
+            # list. Activate that last item, equivalent to clicking it in the
+            # Font panel, then wrap the active font for glyph/layer editing.
             target_package = None
             target_id = None
-            candidate_report = []
-            expected_glyph_names = set(str(name) for name in names)
             for event_pass in range(8):
                 self._process_events()
-                if event_pass:
-                    time.sleep(0.10)
-                open_packages, open_font_count, wrapper_errors = _workspace_open_packages()
-                package_candidates = []
-                exact_matches = []
+                open_fonts = list(all_fonts() or [])
+                if len(open_fonts) > initial_font_count:
+                    newest_font = open_fonts[-1]
+                    set_current_font(newest_font)
+                    self._process_events()
 
-                for candidate in open_packages:
-                    candidate_id = _package_id(candidate)
-                    if candidate_id is None or candidate_id == source_id:
-                        continue
-                    if candidate_id in existing_package_ids:
-                        continue
-
-                    candidate_name = str(
-                        _member_value(candidate, "name", "") or ""
-                    )
-                    candidate_glyph_count = int(
-                        _member_value(candidate, "glyphsCount", 0) or 0
-                    )
-                    try:
-                        candidate_names = _package_glyph_names(candidate)
-                        names_match = candidate_names == expected_glyph_names
-                    except Exception as names_error:
-                        candidate_names = set()
-                        names_match = False
-                        _diag_log(
-                            "duplicate fonts: candidate glyph-name scan failed",
-                            "%s | %s" % (candidate_id, names_error)
+                    active_font = current_font()
+                    if active_font is None:
+                        raise RuntimeError(
+                            "FontLab did not return an active font after selecting "
+                            "the newest font in the Font panel."
                         )
 
-                    candidate_report.append(
-                        "%s:%s:glyphs=%s;names=%s" %
-                        (candidate_id, candidate_name, candidate_glyph_count,
-                         len(candidate_names))
-                    )
-                    package_candidates.append(candidate)
-                    if names_match:
-                        exact_matches.append(candidate)
-
-                _diag_log(
-                    "duplicate fonts: AllFonts candidates",
-                    "pass=%d; open_fonts=%d; new_packages=%d; exact_glyph_matches=%d; "
-                    "wrapper_errors=%s; candidates=%s" %
-                    (event_pass + 1, open_font_count, len(package_candidates),
-                     len(exact_matches), wrapper_errors[:10], candidate_report[-15:])
-                )
-
-                if len(exact_matches) == 1:
-                    target_package = exact_matches[0]
+                    target_package = fl.flPackage(active_font)
                     target_id = _package_id(target_package)
+                    _diag_log(
+                        "duplicate fonts: newest font activated",
+                        "open_fonts=%d; target_id=%s; source_id=%s; name=%s" %
+                        (len(open_fonts), target_id, source_id,
+                         _member_value(target_package, "name", ""))
+                    )
                     break
 
-                if len(exact_matches) > 1:
-                    raise RuntimeError(
-                        "FontLab returned multiple new fonts with the same glyph set; "
-                        "cannot safely choose the duplicate. No layer was removed."
-                    )
-
-                # Fallback only when the open-font list contains exactly one
-                # new candidate and its glyph count matches the source document.
-                if len(package_candidates) == 1:
-                    only_candidate = package_candidates[0]
-                    source_glyph_count = int(
-                        _member_value(source_package, "glyphsCount", 0) or 0
-                    )
-                    candidate_glyph_count = int(
-                        _member_value(only_candidate, "glyphsCount", 0) or 0
-                    )
-                    if candidate_glyph_count == source_glyph_count:
-                        target_package = only_candidate
-                        target_id = _package_id(only_candidate)
-                        break
+                if event_pass < 7:
+                    time.sleep(0.10)
 
             if target_package is None:
-                _diag_log(
-                    "duplicate fonts: AllFonts lookup report",
-                    candidate_report[-30:] if candidate_report else "no new package in fl.AllFonts()"
-                )
                 raise RuntimeError(
-                    "Duplicate Fonts created a copy, but fl.AllFonts() did not expose "
-                    "one unambiguous new font package. No layer was removed."
+                    "Duplicate Fonts did not add a new font to the open-font list. "
+                    "No layer was removed."
                 )
 
             if source_id is not None and target_id == source_id:
                 raise RuntimeError(
-                    "FontLab resolved the source document, not the duplicate; "
-                    "refusing to remove anything."
+                    "The newest font is still the source document; "
+                    "refusing to remove its layer."
                 )
 
             _diag_log(
-                "duplicate fonts: new package identified through findPackageId",
+                "duplicate fonts: selected newest open font",
                 "id=%s; name=%s" %
                 (target_id, _member_value(target_package, "name", ""))
             )
-
-            # Activate the resolved copy before touching any glyphs.
-            current_package = _member_value(workspace, "currentPackage", None)
-            current_id = _package_id(current_package)
-            if current_id != target_id:
-                workspace.currentPackage = target_package
-                self._process_events()
-                _diag_log(
-                    "duplicate fonts: copy activated",
-                    "active=%s; target=%s" %
-                    (_package_id(_member_value(workspace, "currentPackage", None)),
-                     target_id)
-                )
 
             # Locate the exact source-master layer in the duplicate. First scan
             # all glyphs and collect handles; then perform one native batch edit.
