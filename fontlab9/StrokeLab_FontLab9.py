@@ -1189,112 +1189,95 @@ class StrokeLabDialog(QtGui.QDialog):
         except Exception:
             pass
 
-    def _build_native_shapes(self, segment_paths, closed):
-        """Prepare and validate unattached native FontLab shapes."""
-        shapes = []
-        skipped = 0
-        for path_index, segments in enumerate(segment_paths):
-            nodes = _native_nodes_from_segments(segments, closed)
-            if len(nodes) < (3 if closed else 2):
-                skipped += 1
-                continue
-            contour = fl.flContour()
-            for node_index, native_node in enumerate(nodes):
-                try:
-                    contour.add(native_node)
-                except Exception as ex:
-                    raise RuntimeError(
-                        "Cannot append node %d/%d to output contour %d: %s" %
-                        (node_index + 1, len(nodes), path_index + 1, ex)
-                    )
-            contour.closed = bool(closed)
-            count = int(_member_value(contour, "nodesCount", 0) or 0)
-            if count != len(nodes):
-                raise RuntimeError(
-                    "Output contour %d node mismatch: expected %d, got %d." %
-                    (path_index + 1, len(nodes), count)
-                )
-            shape = fl.flShape()
-            shape.addContour(contour, False, True)
-            contour_count = int(_member_value(shape, "contoursCount", 0) or 0)
-            if contour_count <= 0:
-                try:
-                    shape.contours = [contour]
-                except Exception:
-                    pass
-                contour_count = int(_member_value(shape, "contoursCount", 0) or 0)
-            if contour_count <= 0:
-                raise RuntimeError(
-                    "FontLab did not attach output contour %d to its shape." %
-                    (path_index + 1)
-                )
-            shapes.append(shape)
-        return shapes, skipped
-
     def _replace_master_outlines(self, target_package, glyph_name,
-                                 segment_paths, closed, title):
-        """Replace only contour-bearing shapes in one master layer of a copied font."""
+                                 source_layer_name, title):
+        """Transfer prepared StrokeLab shapes into the master and remove the temporary layer."""
         glyph = target_package.findName(glyph_name)
         if not glyph:
             raise RuntimeError("Copied font has no glyph: " + glyph_name)
-        layer = glyph.findLayer(self.store.layer_name)
-        if not layer:
+
+        master_layer = glyph.findLayer(self.store.layer_name)
+        if not master_layer:
             raise RuntimeError(
                 "Copied glyph %s has no master layer %s." %
                 (glyph_name, self.store.layer_name)
             )
-        if bool(_member_value(layer, "isLocked", False)):
+        if bool(_member_value(master_layer, "isLocked", False)):
             raise RuntimeError("Master layer is locked: " + glyph_name)
 
+        derived_layer = glyph.findLayer(source_layer_name)
+        if not derived_layer:
+            return None
+        derived_shapes = list(_member_value(derived_layer, "shapes", []) or [])
+        replacement_shapes = []
+        for shape in derived_shapes:
+            contours = list(_member_value(shape, "contours", []) or [])
+            if contours:
+                replacement_shapes.append(shape)
+        if not replacement_shapes:
+            return None
+
         old_outline_shapes = []
-        all_shapes = list(_member_value(layer, "shapes", []) or [])
-        for shape_index, shape in enumerate(all_shapes):
+        for shape_index, shape in enumerate(
+                list(_member_value(master_layer, "shapes", []) or [])):
             if (bool(_member_value(shape, "isComponent", False)) or
                     bool(_member_value(shape, "isComposite", False))):
                 raise RuntimeError(
-                    "Copied glyph %s contains a component/composite shape at index %d; "
-                    "the original glyph was left unchanged." % (glyph_name, shape_index)
+                    "Master glyph %s contains a component/composite shape at index %d; "
+                    "it was left unchanged." % (glyph_name, shape_index)
                 )
-            shape_contours = list(_member_value(shape, "contours", []) or [])
-            if shape_contours:
+            if list(_member_value(shape, "contours", []) or []):
                 old_outline_shapes.append(shape)
 
-        new_shapes, skipped_paths = self._build_native_shapes(segment_paths, closed)
-        if not new_shapes:
-            raise RuntimeError("No valid native contours were built for " + glyph_name)
+        # Clone source shapes so the derived layer and master do not share
+        # the same native objects. This preserves open/closed state and handles.
+        new_shapes = []
+        for shape_index, source_shape in enumerate(replacement_shapes):
+            try:
+                cloned_shape = source_shape.clone()
+            except Exception as ex:
+                raise RuntimeError(
+                    "Cannot clone shape %d from %s for %s: %s" %
+                    (shape_index + 1, source_layer_name, glyph_name, ex)
+                )
+            if cloned_shape is None:
+                raise RuntimeError(
+                    "FontLab returned an empty shape clone for " + glyph_name
+                )
+            new_shapes.append(cloned_shape)
 
-        # Add and verify the replacement first. Only after that remove old
-        # outlines; this avoids blanking a glyph if FontLab rejects new geometry.
         before = False
         added_shapes = []
         removed_shapes = []
+        derived_layer_removed = False
         try:
-            fl.flItems.notifyChangesApplied(title, [layer, glyph])
+            fl.flItems.notifyChangesApplied(title, [master_layer, glyph])
             before = True
 
+            # Add and verify the replacement geometry before removing the old
+            # outlines. A failed add therefore cannot leave the glyph blank.
             for new_shape in new_shapes:
-                layer.addShape(new_shape)
+                master_layer.addShape(new_shape)
                 added_shapes.append(new_shape)
 
-            readback = list(_member_value(layer, "shapes", []) or [])
-            present_contour_shapes = 0
-            for shape in readback:
-                contours = list(_member_value(shape, "contours", []) or [])
-                if contours:
-                    present_contour_shapes += 1
+            readback = list(_member_value(master_layer, "shapes", []) or [])
+            contour_shape_count = sum(
+                1 for shape in readback
+                if list(_member_value(shape, "contours", []) or [])
+            )
             expected_before_removal = len(old_outline_shapes) + len(new_shapes)
-            if present_contour_shapes < expected_before_removal:
+            if contour_shape_count < expected_before_removal:
                 raise RuntimeError(
                     "FontLab readback found %d contour-bearing shapes; expected at least %d "
                     "for %s." %
-                    (present_contour_shapes, expected_before_removal, glyph_name)
+                    (contour_shape_count, expected_before_removal, glyph_name)
                 )
 
             for old_shape in old_outline_shapes:
-                layer.removeShape(old_shape)
+                master_layer.removeShape(old_shape)
                 removed_shapes.append(old_shape)
 
-            final_shapes = list(_member_value(layer, "shapes", []) or [])
+            final_shapes = list(_member_value(master_layer, "shapes", []) or [])
             final_contours = 0
             final_nodes = 0
             for shape in final_shapes:
@@ -1303,12 +1286,25 @@ class StrokeLabDialog(QtGui.QDialog):
                 for contour in contours:
                     final_nodes += len(list(_member_value(contour, "nodes", []) or []))
 
-            expected_contours = len(new_shapes)
+            expected_contours = sum(
+                int(_member_value(shape, "contoursCount", 0) or 0)
+                for shape in new_shapes
+            )
             if final_contours < expected_contours or final_nodes <= 0:
                 raise RuntimeError(
-                    "Readback mismatch for %s: expected at least %d contours, "
+                    "Readback mismatch for %s: expected at least %d replacement contours, "
                     "found %d contours and %d nodes." %
                     (glyph_name, expected_contours, final_contours, final_nodes)
+                )
+
+            # The temporary StrokeLab layer has been transferred into the
+            # master outline; remove it from the derived font copy.
+            glyph.removeLayer(derived_layer)
+            derived_layer_removed = True
+            if glyph.findLayer(source_layer_name):
+                raise RuntimeError(
+                    "Temporary layer %s could not be removed from %s." %
+                    (source_layer_name, glyph_name)
                 )
 
             try:
@@ -1320,54 +1316,83 @@ class StrokeLabDialog(QtGui.QDialog):
                 "old_shapes_removed": len(removed_shapes),
                 "contours": final_contours,
                 "nodes": final_nodes,
-                "skipped_paths": skipped_paths,
             }
 
         except Exception:
-            # Best-effort recovery inside the new document only.
+            # Best-effort rollback within the derived copy; the source font is
+            # never touched by this operation.
+            if derived_layer_removed:
+                try:
+                    glyph.addLayer(derived_layer)
+                except Exception:
+                    pass
             for shape in added_shapes:
                 try:
-                    layer.removeShape(shape)
+                    master_layer.removeShape(shape)
                 except Exception:
                     pass
             for shape in removed_shapes:
                 try:
-                    layer.addShape(shape)
+                    master_layer.addShape(shape)
                 except Exception:
                     pass
             raise
         finally:
             if before:
                 try:
-                    fl.flItems.notifyChangesApplied(title, [layer, glyph])
+                    fl.flItems.notifyChangesApplied(title, [master_layer, glyph])
                 except Exception:
                     pass
 
     def _create_independent_font(self, mode):
-        """Clone the complete FontLab package and replace outlines in its selected master."""
+        """Clone the complete FontLab package and transfer a prepared StrokeLab layer."""
         if self._batch_running:
             return
         self._save_profile_values()
         if mode == "thin":
             title = "StrokeLab — новый шрифт Thin"
-            closed = True
+            source_layer_name = "StrokeLab Thin"
         else:
             title = "StrokeLab — новый шрифт Axes"
-            closed = False
+            source_layer_name = "StrokeLab Axes"
 
         names = list(self.store.display_order)
         if not names:
             self.info.setPlainText("FontLab не вернул список глифов.")
             return
 
+        # This operation transfers a prepared layer rather than re-running the
+        # analyzer. Require at least one glyph with usable generated contours.
+        prepared = 0
+        for name in names:
+            try:
+                glyph = self.store.package.findName(name)
+                source_layer = glyph.findLayer(source_layer_name) if glyph else None
+                if source_layer and any(
+                    list(_member_value(shape, "contours", []) or [])
+                    for shape in list(_member_value(source_layer, "shapes", []) or [])
+                ):
+                    prepared += 1
+            except Exception:
+                continue
+        if prepared <= 0:
+            self.info.setPlainText(
+                "Не найден подготовленный слой «%s».\\n"
+                "Сначала выполни пакетную генерацию «%s — весь шрифт», "
+                "затем создай из него новый шрифт." %
+                (source_layer_name, "Thin" if mode == "thin" else "Axes")
+            )
+            return
+
         try:
             answer = QtGui.QMessageBox.question(
                 self, "Создать новый шрифт?",
-                "Будет создана независимая копия всего документа FontLab.\n"
-                "В мастер-слое «%s» старые контуры будут заменены на %s.\n"
-                "Исходный шрифт останется без изменений.\n\n"
-                "Составные и неподдерживаемые глифы останутся исходными." %
-                (self.store.layer_name, "тонкие контуры" if mode == "thin" else "открытые оси"),
+                "Будет создана независимая копия всего документа FontLab.\\n"
+                "В мастер-слое «%s» контуры будут заменены геометрией из «%s».\\n"
+                "Временный слой «%s» будет удалён из копии.\\n"
+                "Исходный шрифт и его слои останутся без изменений.\\n\\n"
+                "Глифы без подготовленной геометрии останутся исходными." %
+                (self.store.layer_name, source_layer_name, source_layer_name),
                 QtGui.QMessageBox.Yes | QtGui.QMessageBox.No,
                 QtGui.QMessageBox.No
             )
@@ -1381,7 +1406,6 @@ class StrokeLabDialog(QtGui.QDialog):
             self.raw, self.analysis, self.current_name,
             list(self.predicted), list(self.axes)
         )
-        source_font = self.store.font
         source_package = self.store.package
         source_id = _member_value(source_package, "fgId", None)
         total = len(names)
@@ -1393,18 +1417,18 @@ class StrokeLabDialog(QtGui.QDialog):
         cancelled = False
         started = time.perf_counter()
         target_package = None
-        target_font = None
+        workspace = None
 
         self._batch_cancel_requested = False
         self._set_batch_controls(True)
-        self._set_batch_progress(0, total, "Создание копии документа FontLab…")
+        self._set_batch_progress(0, total, "Создание независимой копии документа FontLab…")
         self.info.setPlainText(
-            "Создание независимой копии шрифта. Исходный документ не изменяется."
+            "Копирование полного документа. Исходный шрифт не изменяется."
         )
 
         try:
-            # flPackage.clone() duplicates the editor's full font package,
-            # including masters and FontLab-specific document data.
+            # flPackage.clone() is a deep, independent clone of the complete
+            # FontLab package, not a copy of glyph outlines alone.
             cloned_object = source_package.clone()
             if cloned_object is None:
                 raise RuntimeError("FontLab returned an empty package clone.")
@@ -1421,8 +1445,7 @@ class StrokeLabDialog(QtGui.QDialog):
                     "The copy was not modified."
                 )
 
-            # Register the deep-cloned package in the FontLab workspace,
-            # then make that package the active document.
+            # Register and activate the cloned document through the workspace API.
             workspace = fl.flWorkspace.instance()
             if not workspace.hasPackage(target_package):
                 workspace.addPackage(target_package)
@@ -1446,7 +1469,8 @@ class StrokeLabDialog(QtGui.QDialog):
 
             self._set_batch_progress(
                 0, total,
-                "Копия создана. Обработка мастер-слоя «%s»." % self.store.layer_name
+                "Копия создана. Перенос слоя «%s» в мастер «%s»." %
+                (source_layer_name, self.store.layer_name)
             )
 
             for index, name in enumerate(names):
@@ -1456,72 +1480,37 @@ class StrokeLabDialog(QtGui.QDialog):
 
                 self._set_batch_progress(
                     index, total,
-                    "Новый шрифт: глиф %d / %d — %s: анализ" %
+                    "Новый шрифт: глиф %d / %d — %s: перенос геометрии" %
                     (index + 1, total, name)
                 )
-                raw = None
-                result = None
-                paths = None
                 try:
-                    raw = self.store.raw(name, False)
-                    result = analyze(raw, self.store.upm, self.profiles)
-
-                    self._set_batch_progress(
-                        index, total,
-                        "Новый шрифт: глиф %d / %d — %s: построение геометрии" %
-                        (index + 1, total, name)
+                    transferred = self._replace_master_outlines(
+                        target_package, name, source_layer_name,
+                        "StrokeLab: перенос контуров в новый шрифт"
                     )
-                    if mode == "thin":
-                        prm = self.profiles[result.glyph_class]
-                        paths = glyph_contours(
-                            result,
-                            ExportOptions(mode="thin", thin_ratio=prm.thin_ratio,
-                                          use_pathops=False)
-                        )
-                    else:
-                        paths = glyph_centerline_paths(result)
-
-                    if not paths:
+                    if transferred is None:
                         no_geometry += 1
                     else:
-                        self._set_batch_progress(
-                            index, total,
-                            "Новый шрифт: глиф %d / %d — %s: замена контуров" %
-                            (index + 1, total, name)
-                        )
-                        self._replace_master_outlines(
-                            target_package, name, paths, closed,
-                            "StrokeLab: заменить контуры в новом шрифте"
-                        )
                         changed += 1
                     processed += 1
-
                 except Exception as ex:
                     failed.append("%s: %s: %s" % (name, type(ex).__name__, ex))
                     processed += 1
                     skipped += 1
-                finally:
-                    try:
-                        self.store._cache.pop((str(name), False), None)
-                    except Exception:
-                        pass
-                    raw = None
-                    result = None
-                    paths = None
 
                 self._set_batch_progress(
                     processed, total,
-                    "Новый шрифт: %d / %d — заменено: %d, без геометрии: %d, ошибок: %d" %
+                    "Новый шрифт: %d / %d — перенесено: %d, без геометрии: %d, ошибок: %d" %
                     (processed, total, changed, no_geometry, len(failed))
                 )
-                if processed % 12 == 0:
+                if processed % 20 == 0:
                     gc.collect()
                 if self._batch_cancel_requested:
                     cancelled = True
                     break
 
             try:
-                fl.Update(target_font)
+                fl.Update(_member_value(target_package, "fgPackage", None))
             except Exception:
                 pass
             try:
@@ -1530,12 +1519,11 @@ class StrokeLabDialog(QtGui.QDialog):
                 pass
 
         except Exception:
-            # Setup failure: restore the original active font when possible.
-            if processed == 0:
+            # Setup failure: switch back to the source document when possible.
+            if processed == 0 and workspace is not None:
                 try:
-                    if "workspace" in locals():
-                        workspace.currentPackage = source_package
-                        self._process_events()
+                    workspace.currentPackage = source_package
+                    self._process_events()
                 except Exception:
                     pass
             raise
@@ -1551,11 +1539,12 @@ class StrokeLabDialog(QtGui.QDialog):
         summary = [
             title,
             "Создана независимая копия документа FontLab.",
-            "Обрабатывался мастер: %s" % self.store.layer_name,
+            "Исходный мастер: %s" % self.store.layer_name,
+            "Источник контуров: %s" % source_layer_name,
             "Всего глифов: %d" % total,
             "Обработано: %d" % processed,
-            "Контуры заменены: %d" % changed,
-            "Без подходящей геометрии (оставлены исходными): %d" % no_geometry,
+            "Контуры перенесены в мастер: %d" % changed,
+            "Без подготовленной геометрии (оставлены исходными): %d" % no_geometry,
             "Пропущено/ошибок: %d" % skipped,
             "Время: %02d:%02d" % (minutes, seconds),
         ]
@@ -1586,13 +1575,13 @@ class StrokeLabDialog(QtGui.QDialog):
                 total, total,
                 "ГОТОВО — новый шрифт создан. Сохраните его через Ctrl+Shift+S."
             )
-        self.info.setPlainText("\n".join(summary))
+        self.info.setPlainText("\\n".join(summary))
 
         try:
             message = (
-                ("Обработка остановлена.\n" if cancelled else "Новый шрифт создан.\n") +
-                "Заменено глифов: %d из %d.\n" % (changed, total) +
-                "Ошибок/пропусков: %d.\n\n" % skipped +
+                ("Обработка остановлена.\\n" if cancelled else "Новый шрифт создан.\\n") +
+                "Контуры перенесены у %d из %d глифов.\\n" % (changed, total) +
+                "Ошибок/пропусков: %d.\\n\\n" % skipped +
                 ("Новый документ открыт частично; сохраните только если нужен частичный результат."
                  if cancelled else
                  "Новый документ активен. Сохраните его через Save Font As (Ctrl+Shift+S) "
