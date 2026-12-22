@@ -5199,6 +5199,7 @@ def connect_axes(a: "Analysis", upm: int, prm: Params) -> None:
 
 # --- Original export result settings and pure vector reconstruction ---
 
+@dataclass
 class ExportOptions:
     mode: str = "thin"  # 'thin' | 'axes'
     thin_mode: str = "ratio"  # 'ratio': доля от исходной толщины | 'absolute': одинаковая толщина штрихов
