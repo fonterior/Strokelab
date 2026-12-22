@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.6"
+BUILD_ID = "2026-12-22.7"
 
 # The native script intentionally has no boolean-path dependency.
 HAVE_PATHOPS = False
@@ -556,6 +556,13 @@ class StrokeLabDialog(QtGui.QDialog):
         batch_row.addWidget(self.all_axes_button)
         root.addLayout(batch_row)
 
+        derived_row = QtGui.QHBoxLayout()
+        self.new_font_thin_button = QtGui.QPushButton("Новый шрифт — Thin")
+        self.new_font_axes_button = QtGui.QPushButton("Новый шрифт — Axes")
+        derived_row.addWidget(self.new_font_thin_button)
+        derived_row.addWidget(self.new_font_axes_button)
+        root.addLayout(derived_row)
+
         self.batch_status = QtGui.QLabel("Пакетная обработка не запущена.")
         root.addWidget(self.batch_status)
         self.batch_progress = QtGui.QProgressBar()
@@ -578,6 +585,8 @@ class StrokeLabDialog(QtGui.QDialog):
             (self.axes_button, "clicked", self.create_axes_layer, "Создать слой StrokeLab Axes"),
             (self.all_thin_button, "clicked", self.create_all_thin_layers, "Thin — весь шрифт"),
             (self.all_axes_button, "clicked", self.create_all_axes_layers, "Axes — весь шрифт"),
+            (self.new_font_thin_button, "clicked", self.create_new_font_thin, "Новый шрифт — Thin"),
+            (self.new_font_axes_button, "clicked", self.create_new_font_axes, "Новый шрифт — Axes"),
             (self.cancel_batch_button, "clicked", self.request_batch_cancel, "Остановить обработку"),
             (self.close_button, "clicked", self.close, "Закрыть"),
         ]
@@ -956,7 +965,8 @@ class StrokeLabDialog(QtGui.QDialog):
         controls = [
             self.glyph_combo, self.param_tabs,
             self.analyze_button, self.thin_button, self.axes_button,
-            self.all_thin_button, self.all_axes_button
+            self.all_thin_button, self.all_axes_button,
+            self.new_font_thin_button, self.new_font_axes_button
         ]
         for widget in controls:
             try:
@@ -1178,6 +1188,442 @@ class StrokeLabDialog(QtGui.QDialog):
             )
         except Exception:
             pass
+
+    def _build_native_shapes(self, segment_paths, closed):
+        """Prepare and validate unattached native FontLab shapes."""
+        shapes = []
+        skipped = 0
+        for path_index, segments in enumerate(segment_paths):
+            nodes = _native_nodes_from_segments(segments, closed)
+            if len(nodes) < (3 if closed else 2):
+                skipped += 1
+                continue
+            contour = fl.flContour()
+            for node_index, native_node in enumerate(nodes):
+                try:
+                    contour.add(native_node)
+                except Exception as ex:
+                    raise RuntimeError(
+                        "Cannot append node %d/%d to output contour %d: %s" %
+                        (node_index + 1, len(nodes), path_index + 1, ex)
+                    )
+            contour.closed = bool(closed)
+            count = int(_member_value(contour, "nodesCount", 0) or 0)
+            if count != len(nodes):
+                raise RuntimeError(
+                    "Output contour %d node mismatch: expected %d, got %d." %
+                    (path_index + 1, len(nodes), count)
+                )
+            shape = fl.flShape()
+            shape.addContour(contour, False, True)
+            contour_count = int(_member_value(shape, "contoursCount", 0) or 0)
+            if contour_count <= 0:
+                try:
+                    shape.contours = [contour]
+                except Exception:
+                    pass
+                contour_count = int(_member_value(shape, "contoursCount", 0) or 0)
+            if contour_count <= 0:
+                raise RuntimeError(
+                    "FontLab did not attach output contour %d to its shape." %
+                    (path_index + 1)
+                )
+            shapes.append(shape)
+        return shapes, skipped
+
+    def _replace_master_outlines(self, target_package, glyph_name,
+                                 segment_paths, closed, title):
+        """Replace only contour-bearing shapes in one master layer of a copied font."""
+        glyph = target_package.findName(glyph_name)
+        if not glyph:
+            raise RuntimeError("Copied font has no glyph: " + glyph_name)
+        layer = glyph.findLayer(self.store.layer_name)
+        if not layer:
+            raise RuntimeError(
+                "Copied glyph %s has no master layer %s." %
+                (glyph_name, self.store.layer_name)
+            )
+        if bool(_member_value(layer, "isLocked", False)):
+            raise RuntimeError("Master layer is locked: " + glyph_name)
+
+        old_outline_shapes = []
+        all_shapes = list(_member_value(layer, "shapes", []) or [])
+        for shape_index, shape in enumerate(all_shapes):
+            if (bool(_member_value(shape, "isComponent", False)) or
+                    bool(_member_value(shape, "isComposite", False))):
+                raise RuntimeError(
+                    "Copied glyph %s contains a component/composite shape at index %d; "
+                    "the original glyph was left unchanged." % (glyph_name, shape_index)
+                )
+            shape_contours = list(_member_value(shape, "contours", []) or [])
+            if shape_contours:
+                old_outline_shapes.append(shape)
+
+        new_shapes, skipped_paths = self._build_native_shapes(segment_paths, closed)
+        if not new_shapes:
+            raise RuntimeError("No valid native contours were built for " + glyph_name)
+
+        # Add and verify the replacement first. Only after that remove old
+        # outlines; this avoids blanking a glyph if FontLab rejects new geometry.
+        before = False
+        added_shapes = []
+        removed_shapes = []
+        try:
+            fl.flItems.notifyChangesApplied(title, [layer, glyph])
+            before = True
+
+            for new_shape in new_shapes:
+                layer.addShape(new_shape)
+                added_shapes.append(new_shape)
+
+            readback = list(_member_value(layer, "shapes", []) or [])
+            present_new = 0
+            for shape in readback:
+                contours = list(_member_value(shape, "contours", []) or [])
+                if contours and any(shape is item for item in added_shapes):
+                    present_new += 1
+            if present_new != len(new_shapes):
+                raise RuntimeError(
+                    "FontLab accepted %d of %d replacement shapes for %s." %
+                    (present_new, len(new_shapes), glyph_name)
+                )
+
+            for old_shape in old_outline_shapes:
+                layer.removeShape(old_shape)
+                removed_shapes.append(old_shape)
+
+            final_shapes = list(_member_value(layer, "shapes", []) or [])
+            final_contours = 0
+            final_nodes = 0
+            for shape in final_shapes:
+                contours = list(_member_value(shape, "contours", []) or [])
+                final_contours += len(contours)
+                for contour in contours:
+                    final_nodes += len(list(_member_value(contour, "nodes", []) or []))
+
+            expected_contours = len(new_shapes)
+            if final_contours < expected_contours or final_nodes <= 0:
+                raise RuntimeError(
+                    "Readback mismatch for %s: expected at least %d contours, "
+                    "found %d contours and %d nodes." %
+                    (glyph_name, expected_contours, final_contours, final_nodes)
+                )
+
+            try:
+                fl.Update(glyph)
+            except Exception:
+                pass
+            return {
+                "shapes": len(new_shapes),
+                "old_shapes_removed": len(removed_shapes),
+                "contours": final_contours,
+                "nodes": final_nodes,
+                "skipped_paths": skipped_paths,
+            }
+
+        except Exception:
+            # Best-effort recovery inside the new document only.
+            for shape in added_shapes:
+                try:
+                    layer.removeShape(shape)
+                except Exception:
+                    pass
+            for shape in removed_shapes:
+                try:
+                    layer.addShape(shape)
+                except Exception:
+                    pass
+            raise
+        finally:
+            if before:
+                try:
+                    fl.flItems.notifyChangesApplied(title, [layer, glyph])
+                except Exception:
+                    pass
+
+    def _create_independent_font(self, mode):
+        """Clone the complete FontLab package and replace outlines in its selected master."""
+        if self._batch_running:
+            return
+        self._save_profile_values()
+        if mode == "thin":
+            title = "StrokeLab — новый шрифт Thin"
+            closed = True
+            layer_label = "Thin"
+        else:
+            title = "StrokeLab — новый шрифт Axes"
+            closed = False
+            layer_label = "Axes"
+
+        names = list(self.store.display_order)
+        if not names:
+            self.info.setPlainText("FontLab не вернул список глифов.")
+            return
+
+        try:
+            answer = QtGui.QMessageBox.question(
+                self, "Создать новый шрифт?",
+                "Будет создана независимая копия всего документа FontLab.\\n"
+                "В мастер-слое «%s» старые контуры будут заменены на %s.\\n"
+                "Исходный шрифт останется без изменений.\\n\\n"
+                "Составные и неподдерживаемые глифы останутся исходными." %
+                (self.store.layer_name, "тонкие контуры" if mode == "thin" else "открытые оси"),
+                QtGui.QMessageBox.Yes | QtGui.QMessageBox.No,
+                QtGui.QMessageBox.No
+            )
+            if answer != QtGui.QMessageBox.Yes:
+                return
+        except Exception:
+            self.info.setPlainText("Не удалось показать подтверждение. Новый шрифт не создан.")
+            return
+
+        old_state = (
+            self.raw, self.analysis, self.current_name,
+            list(self.predicted), list(self.axes)
+        )
+        source_font = self.store.font
+        source_package = self.store.package
+        source_id = _member_value(source_package, "fgId", None)
+        total = len(names)
+        processed = 0
+        changed = 0
+        no_geometry = 0
+        skipped = 0
+        failed = []
+        cancelled = False
+        started = time.perf_counter()
+        target_package = None
+        target_font = None
+
+        self._batch_cancel_requested = False
+        self._set_batch_controls(True)
+        self._set_batch_progress(0, total, "Создание копии документа FontLab…")
+        self.info.setPlainText(
+            "Создание независимой копии шрифта. Исходный документ не изменяется."
+        )
+
+        try:
+            # flPackage.clone() duplicates the editor's full font package,
+            # including masters and FontLab-specific document data.
+            cloned_object = source_package.clone()
+            if cloned_object is None:
+                raise RuntimeError("FontLab returned an empty package clone.")
+            target_package = fl.flPackage(cloned_object)
+            target_font = _member_value(target_package, "fgPackage", None)
+            if target_font is None:
+                raise RuntimeError("Cloned package has no FontGate font.")
+
+            source_names = set(self.store.display_order)
+            clone_names = set(str(n) for n in target_font.keys())
+            if source_names != clone_names:
+                raise RuntimeError(
+                    "The cloned font glyph set differs from the source. "
+                    "The copy was not modified."
+                )
+
+            try:
+                fl.flItems.requestPackageBorn(target_package)
+            except Exception as ex:
+                raise RuntimeError("FontLab could not register the cloned font: %s" % ex)
+            self._process_events()
+
+            try:
+                fl.SetCurrentFont(target_font)
+            except Exception as ex:
+                raise RuntimeError("FontLab could not activate the cloned font: %s" % ex)
+            self._process_events()
+
+            active_font = fl.CurrentFont()
+            if active_font is None:
+                raise RuntimeError("FontLab did not activate the new font.")
+            active_package = fl.flPackage(active_font)
+            active_id = _member_value(active_package, "fgId", None)
+            if source_id is not None and active_id is not None:
+                if int(source_id) == int(active_id):
+                    raise RuntimeError(
+                        "FontLab still reports the source package as active; "
+                        "the copy was not modified."
+                    )
+            if set(str(n) for n in active_font.keys()) != source_names:
+                raise RuntimeError("The active document is not the complete cloned font.")
+            target_package = active_package
+
+            self._set_batch_progress(
+                0, total,
+                "Копия создана. Обработка мастер-слоя «%s»." % self.store.layer_name
+            )
+
+            for index, name in enumerate(names):
+                if self._batch_cancel_requested:
+                    cancelled = True
+                    break
+
+                self._set_batch_progress(
+                    index, total,
+                    "Новый шрифт: глиф %d / %d — %s: анализ" %
+                    (index + 1, total, name)
+                )
+                raw = None
+                result = None
+                paths = None
+                try:
+                    raw = self.store.raw(name, False)
+                    result = analyze(raw, self.store.upm, self.profiles)
+
+                    self._set_batch_progress(
+                        index, total,
+                        "Новый шрифт: глиф %d / %d — %s: построение геометрии" %
+                        (index + 1, total, name)
+                    )
+                    if mode == "thin":
+                        prm = self.profiles[result.glyph_class]
+                        paths = glyph_contours(
+                            result,
+                            ExportOptions(mode="thin", thin_ratio=prm.thin_ratio,
+                                          use_pathops=False)
+                        )
+                    else:
+                        paths = glyph_centerline_paths(result)
+
+                    if not paths:
+                        no_geometry += 1
+                    else:
+                        self._set_batch_progress(
+                            index, total,
+                            "Новый шрифт: глиф %d / %d — %s: замена контуров" %
+                            (index + 1, total, name)
+                        )
+                        self._replace_master_outlines(
+                            target_package, name, paths, closed,
+                            "StrokeLab: заменить контуры в новом шрифте"
+                        )
+                        changed += 1
+                    processed += 1
+
+                except Exception as ex:
+                    failed.append("%s: %s: %s" % (name, type(ex).__name__, ex))
+                    processed += 1
+                    skipped += 1
+                finally:
+                    try:
+                        self.store._cache.pop((str(name), False), None)
+                    except Exception:
+                        pass
+                    raw = None
+                    result = None
+                    paths = None
+
+                self._set_batch_progress(
+                    processed, total,
+                    "Новый шрифт: %d / %d — заменено: %d, без геометрии: %d, ошибок: %d" %
+                    (processed, total, changed, no_geometry, len(failed))
+                )
+                if processed % 12 == 0:
+                    gc.collect()
+                if self._batch_cancel_requested:
+                    cancelled = True
+                    break
+
+            try:
+                fl.Update(target_font)
+            except Exception:
+                pass
+            try:
+                fl.flItems.notifyPackageUpdated(target_package)
+            except Exception:
+                pass
+
+        except Exception:
+            # Setup failure: restore the original active font when possible.
+            if processed == 0:
+                try:
+                    fl.SetCurrentFont(source_font)
+                    self._process_events()
+                except Exception:
+                    pass
+            raise
+        finally:
+            self.raw, self.analysis, self.current_name = old_state[0], old_state[1], old_state[2]
+            self.predicted, self.axes = old_state[3], old_state[4]
+            self.preview.set_data(self.raw, self.analysis, self.predicted, self.axes)
+            self._set_batch_controls(False)
+            gc.collect()
+
+        elapsed = max(0.0, time.perf_counter() - started)
+        minutes, seconds = int(elapsed // 60), int(elapsed % 60)
+        summary = [
+            title,
+            "Создана независимая копия документа FontLab.",
+            "Обрабатывался мастер: %s" % self.store.layer_name,
+            "Всего глифов: %d" % total,
+            "Обработано: %d" % processed,
+            "Контуры заменены: %d" % changed,
+            "Без подходящей геометрии (оставлены исходными): %d" % no_geometry,
+            "Пропущено/ошибок: %d" % skipped,
+            "Время: %02d:%02d" % (minutes, seconds),
+        ]
+        if failed:
+            summary.append("")
+            summary.append("Первые ошибки:")
+            summary.extend(failed[:30])
+            if len(failed) > 30:
+                summary.append("… и ещё %d" % (len(failed) - 30))
+        if cancelled:
+            summary.extend([
+                "",
+                "ОБРАБОТКА ОСТАНОВЛЕНА. Новый шрифт содержит частичный результат."
+            ])
+            self._set_batch_progress(
+                processed, total,
+                "ОСТАНОВЛЕНО — новый документ открыт; обработано %d / %d." %
+                (processed, total)
+            )
+        else:
+            summary.extend([
+                "",
+                "ГОТОВО — новый шрифт открыт в FontLab и выбран активным.",
+                "Сохраните его через Save Font As (Ctrl+Shift+S) в формате VFC или VFJ.",
+                "Не используйте обычный Ctrl+S до первого Save As: копия может наследовать путь исходного файла."
+            ])
+            self._set_batch_progress(
+                total, total,
+                "ГОТОВО — новый шрифт создан. Сохраните его через Ctrl+Shift+S."
+            )
+        self.info.setPlainText("\\n".join(summary))
+
+        try:
+            message = (
+                ("Обработка остановлена.\\n" if cancelled else "Новый шрифт создан.\\n") +
+                "Заменено глифов: %d из %d.\\n" % (changed, total) +
+                "Ошибок/пропусков: %d.\\n\\n" % skipped +
+                ("Новый документ открыт частично; сохраните только если нужен частичный результат."
+                 if cancelled else
+                 "Новый документ активен. Сохраните его через Save Font As (Ctrl+Shift+S) "
+                 "в формате VFC или VFJ. Не нажимайте обычный Ctrl+S до первого Save As.")
+            )
+            QtGui.QMessageBox.information(self, title, message)
+        except Exception:
+            pass
+
+    def create_new_font_thin(self):
+        try:
+            self._create_independent_font("thin")
+        except Exception:
+            import traceback
+            self.info.setPlainText(
+                "Ошибка создания нового Thin-шрифта:\\n" + traceback.format_exc()
+            )
+            self._set_batch_controls(False)
+
+    def create_new_font_axes(self):
+        try:
+            self._create_independent_font("axes")
+        except Exception:
+            import traceback
+            self.info.setPlainText(
+                "Ошибка создания нового Axes-шрифта:\\n" + traceback.format_exc()
+            )
+            self._set_batch_controls(False)
 
     def create_all_thin_layers(self):
         try:
