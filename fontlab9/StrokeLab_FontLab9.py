@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.51"
+BUILD_ID = "2026-12-22.52"
 STROKELAB_PANEL_ID = 1398037570
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
@@ -980,9 +980,9 @@ class StrokeLabDialog(QtGui.QDialog):
             pass
         super(StrokeLabDialog, self).__init__(parent)
         self.store = FontStore()
-        self.profiles = {"straight": Params(), "curved": Params()}
-        self.profiles["straight"].remove_overlaps = False
-        self.profiles["curved"].remove_overlaps = False
+        # One shared parameter set is used for every glyph, regardless of its geometry class.
+        self.params = Params()
+        self.params.remove_overlaps = False
         self.analysis = None
         self.raw = None
         self.current_name = ""
@@ -1057,8 +1057,7 @@ class StrokeLabDialog(QtGui.QDialog):
         controls_layout.setSpacing(6)
 
         self.param_tabs = QtGui.QTabWidget()
-        self.param_tabs.addTab(self._build_profile_page("straight"), "Прямые")
-        self.param_tabs.addTab(self._build_profile_page("curved"), "Кривые")
+        self.param_tabs.addTab(self._build_settings_page(), "Общие настройки")
         controls_layout.addWidget(self.param_tabs, 1)
 
         self.analyze_button = QtGui.QPushButton("Анализировать")
@@ -1182,14 +1181,15 @@ class StrokeLabDialog(QtGui.QDialog):
 
         return False, "; ".join(errors)
 
-    def _build_profile_page(self, profile_key):
+    def _build_settings_page(self):
+        """Build one shared settings page; every parameter applies to all glyphs."""
         page = QtGui.QWidget()
         page_layout = QtGui.QVBoxLayout(page)
         scroll = QtGui.QScrollArea()
         scroll.setWidgetResizable(True)
         form_widget = QtGui.QWidget()
         form = QtGui.QFormLayout(form_widget)
-        prm = self.profiles[profile_key]
+        prm = self.params
 
         for item in fields(Params):
             name = item.name
@@ -1220,50 +1220,44 @@ class StrokeLabDialog(QtGui.QDialog):
                     "во временной копии документа. Операция обрабатывает отдельные "
                     "контурные элементы в выбранном мастере; исходный шрифт не изменяется."
                 )
-            self.param_widgets[(profile_key, name)] = widget
+            self.param_widgets[name] = widget
 
         scroll.setWidget(form_widget)
         page_layout.addWidget(scroll)
         return page
 
     def _save_profile_values(self):
-        """Commit visible Qt editor text, then copy every control into its profile."""
-        saved_profiles = {}
-        for key, prm in self.profiles.items():
-            saved_values = {}
-            for item in fields(Params):
-                name = item.name
-                widget = self.param_widgets.get((key, name))
-                if widget is None:
-                    continue
+        """Commit every visible control into the single shared Params instance."""
+        saved_values = {}
+        for item in fields(Params):
+            name = item.name
+            widget = self.param_widgets.get(name)
+            if widget is None:
+                continue
 
-                # QAbstractSpinBox may still hold uncommitted text in its line edit.
-                # Interpret it explicitly before reading value(), especially when the
-                # user clicks Analyze immediately after typing a new thickness value.
-                try:
-                    interpret_text = getattr(widget, "interpretText", None)
-                    if callable(interpret_text):
-                        interpret_text()
-                except Exception:
-                    pass
+            # QAbstractSpinBox may still hold uncommitted text in its line edit.
+            try:
+                interpret_text = getattr(widget, "interpretText", None)
+                if callable(interpret_text):
+                    interpret_text()
+            except Exception:
+                pass
 
-                current = getattr(prm, name)
-                if isinstance(current, bool):
-                    value = bool(_member_value(widget, "isChecked", False))
-                elif isinstance(current, int):
-                    value = int(_member_value(widget, "value", current))
-                else:
-                    value = float(_member_value(widget, "value", current))
-                    if not math.isfinite(value):
-                        value = float(current)
+            current = getattr(self.params, name)
+            if isinstance(current, bool):
+                value = bool(_member_value(widget, "isChecked", False))
+            elif isinstance(current, int):
+                value = int(_member_value(widget, "value", current))
+            else:
+                value = float(_member_value(widget, "value", current))
+                if not math.isfinite(value):
+                    value = float(current)
 
-                setattr(prm, name, value)
-                saved_values[name] = value
+            setattr(self.params, name, value)
+            saved_values[name] = value
 
-            saved_profiles[key] = saved_values
-
-        self._last_saved_profile_values = saved_profiles
-        return saved_profiles
+        self._last_saved_parameters = saved_values
+        return saved_values
 
     def _glyph_name(self):
         return str(_member_value(self.glyph_combo, "currentText", "") or "")
@@ -1309,11 +1303,10 @@ class StrokeLabDialog(QtGui.QDialog):
     def _analyze_glyph(self, name):
         """Analyze raw geometry, then repeat on native overlap-cleaned geometry if enabled."""
         raw = self.store.raw(name, False)
-        result = analyze(raw, self.store.upm, self.profiles)
-        initial_profile = self.profiles[result.glyph_class]
-        if bool(initial_profile.remove_overlaps):
+        result = analyze(raw, self.store.upm, self.params)
+        if bool(self.params.remove_overlaps):
             raw = self.store.raw(name, True)
-            result = analyze(raw, self.store.upm, self.profiles)
+            result = analyze(raw, self.store.upm, self.params)
         return raw, result
 
     def analyze_current(self):
@@ -1321,19 +1314,19 @@ class StrokeLabDialog(QtGui.QDialog):
             self._save_profile_values()
             name = self._glyph_name()
             raw, result = self._analyze_glyph(name)
-            active_profile = self.profiles[result.glyph_class]
+            prm = self.params
             _diag_log(
-                "analysis profile",
-                "glyph=%s; profile=%s; thin_ratio=%.4f; max_dev=%.2f; "
+                "analysis parameters",
+                "glyph=%s; geometry_class=%s; thin_ratio=%.4f; max_dev=%.2f; "
                 "disc_slack=%.3f; node_merge=%.3f; line_merge_off=%.3f; "
                 "gap_factor=%.3f" % (
-                    name, result.glyph_class, active_profile.thin_ratio,
-                    active_profile.max_dev, active_profile.disc_slack,
-                    active_profile.node_merge, active_profile.line_merge_off,
-                    active_profile.gap_factor
+                    name, result.glyph_class, prm.thin_ratio,
+                    prm.max_dev, prm.disc_slack,
+                    prm.node_merge, prm.line_merge_off,
+                    prm.gap_factor
                 )
             )
-            options = ExportOptions(mode="thin", thin_ratio=active_profile.thin_ratio,
+            options = ExportOptions(mode="thin", thin_ratio=prm.thin_ratio,
                                     use_pathops=False)
             predicted = glyph_contours(result, options)
             axes = glyph_centerline_paths(result)
@@ -1344,8 +1337,8 @@ class StrokeLabDialog(QtGui.QDialog):
             counts = result.counts()
             lines = [
                 self.store.describe(name),
-                "Класс: %s; применён профиль: %s" %
-                ("только прямые" if result.glyph_class == "straight" else "есть кривые", result.glyph_class),
+                "Класс геометрии: %s; применён общий набор настроек" %
+                ("только прямые" if result.glyph_class == "straight" else "есть кривые"),
                 "Измеренная средняя толщина штриха: %.1f ед.; тонкое начертание: %.1f%% (≈ %.1f ед.)" %
                 (result.mean_w, active_profile.thin_ratio * 100.0,
                  result.mean_w * active_profile.thin_ratio),
@@ -1721,10 +1714,9 @@ class StrokeLabDialog(QtGui.QDialog):
                         (index + 1, total, name)
                     )
                     if mode == "thin":
-                        prm = self.profiles[result.glyph_class]
                         paths = glyph_contours(
                             result,
-                            ExportOptions(mode="thin", thin_ratio=prm.thin_ratio,
+                            ExportOptions(mode="thin", thin_ratio=self.params.thin_ratio,
                                           use_pathops=False)
                         )
                     else:
@@ -2476,10 +2468,9 @@ class StrokeLabDialog(QtGui.QDialog):
         if not self.analyze_current():
             return
         try:
-            prm = self.profiles[self.analysis.glyph_class]
             result = glyph_contours(
                 self.analysis,
-                ExportOptions(mode="thin", thin_ratio=prm.thin_ratio,
+                ExportOptions(mode="thin", thin_ratio=self.params.thin_ratio,
                               use_pathops=False)
             )
             if not result:
@@ -2931,13 +2922,8 @@ def _fill_is_left(edges: List[Edge], polys: List[List[Pt]], eps: float) -> bool:
     return score >= 0
 
 
-def analyze(raw: RawGlyph, upm: int, profiles) -> Analysis:
-    """profiles: один Params или словарь {'straight': Params, 'curved': Params}.
-    Рёбра строятся по настройкам набора «curved» (параметры рёбер общие для обоих наборов),
-    затем по классу буквы выбирается набор для поиска штрихов и соединения осей."""
-    if not isinstance(profiles, dict):
-        profiles = {"straight": profiles, "curved": profiles}
-    prm = profiles["curved"]
+def analyze(raw: RawGlyph, upm: int, prm: Params) -> Analysis:
+    """Analyze any glyph with the same shared parameter set, independent of geometry class."""
     min_len = max(0.3, upm * 0.0005)
     contours: List[List[Edge]] = []
     for segs in raw.contours:
@@ -2990,14 +2976,13 @@ def analyze(raw: RawGlyph, upm: int, profiles) -> Analysis:
     bb = raw.bbox() or (0.0, 0.0, raw.advance, 0.0)
     res = Analysis(contours, vertices, raw.contours, raw.advance, bb, all_edges, polys)
     res.glyph_class = "straight" if all(e.kind == "line" for e in all_edges) else "curved"
-    sp = profiles[res.glyph_class]
     try:
-        find_strokes(res, upm, sp)
+        find_strokes(res, upm, prm)
     except Exception as ex:  # разбор на рёбра остаётся доступным при сбое поиска штрихов
         res.stroke_error = f"{type(ex).__name__}: {ex}"
         res.strokes = []
     try:
-        connect_axes(res, upm, sp)
+        connect_axes(res, upm, prm)
     except Exception as ex:
         res.skeleton_error = f"{type(ex).__name__}: {ex}"
         res.joints, res.end_marks, res.pred_orig, res.pred_thin, res.scores = [], [], [], [], {}
