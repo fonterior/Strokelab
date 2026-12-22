@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.20"
+BUILD_ID = "2026-12-22.21"
 
 # The native script intentionally has no boolean-path dependency.
 HAVE_PATHOPS = False
@@ -134,27 +134,40 @@ def _clone_font_package(source_package, purpose):
         errors.append("flPackage().assignData: %s: %s" %
                       (type(ex).__name__, ex))
 
-    # Fallback: FontGate documents copyFrom() as a complete data+glyph copy.
+    # Fallback: construct a fresh FontGate font using the exact runtime
+    # class of CurrentFont(). The fgFont type is not exported as fl.fgFont
+    # in every FontLab 9 PythonQt build.
     try:
-        new_font = fl.fgFont()
+        font_type = type(source_font)
+        new_font = font_type()
         if new_font is None:
-            raise RuntimeError("fl.fgFont() returned None")
+            raise RuntimeError("%s() returned None" % getattr(font_type, "__name__", "fgFont"))
+
         copy_from = getattr(new_font, "copyFrom", None)
         if not callable(copy_from):
-            raise RuntimeError("fgFont.copyFrom is not available")
+            raise RuntimeError(
+                "Runtime FontGate font class %s has no copyFrom(source_font)" %
+                getattr(font_type, "__name__", repr(font_type))
+            )
+
         copy_from(source_font)
-        new_font.update()
+        try:
+            new_font.update()
+        except Exception:
+            pass
+
         candidate = fl.flPackage(new_font)
         if candidate is None:
-            raise RuntimeError("fl.flPackage(copied_fgFont) returned None")
-        # Restore package-level editor metadata before validation; some FontLab
-        # builds keep master ordering and style metadata outside fgFont.
+            raise RuntimeError("fl.flPackage(copied FontGate font) returned None")
+
+        # Restore package-level editor metadata not owned by fgFont.
         for field_name in (
-            "name", "masters", "fontLayerOrder", "master", "defaultMaster",
-            "axes", "instances", "variationPackages", "packageLib", "masterLib",
-            "ascender_value", "descender_value", "xHeight_value", "capsHeight_value",
-            "italicAngle_value", "underlinePosition_value", "underlineThickness_value",
-            "versionMajor", "versionMinor", "weight", "width", "psn", "sgn", "tfn"
+            "name", "fontLayerOrder", "axes", "instances", "variationPackages",
+            "packageLib", "masterLib", "ascender_value", "descender_value",
+            "xHeight_value", "capsHeight_value", "italicAngle_value",
+            "underlinePosition_value", "underlineThickness_value",
+            "versionMajor", "versionMinor", "weight", "width", "psn", "sgn",
+            "tfn", "ffn", "tsn"
         ):
             try:
                 value = _member_value(source_package, field_name, None)
@@ -162,11 +175,28 @@ def _clone_font_package(source_package, purpose):
                     setattr(candidate, field_name, value)
             except Exception:
                 pass
-        candidate.update()
-        candidate = validate(candidate, "fgFont().copyFrom(source_fgFont), metadata")
+
+        try:
+            source_master = str(_member_value(source_package, "master", "") or
+                                _member_value(source_package, "defaultMaster", "") or "")
+            if source_master:
+                candidate.setMaster(source_master)
+        except Exception:
+            pass
+
+        try:
+            candidate.update()
+        except Exception:
+            pass
+
+        candidate = validate(
+            candidate,
+            "type(source_fgFont)().copyFrom(source_fgFont), package metadata"
+        )
         return candidate
     except Exception as ex:
-        errors.append("fgFont().copyFrom: %s: %s" % (type(ex).__name__, ex))
+        errors.append("runtime fgFont type + copyFrom: %s: %s" %
+                      (type(ex).__name__, ex))
 
     raise RuntimeError(
         "FontLab could not create a valid independent copy for %s. Attempts: %s" %
