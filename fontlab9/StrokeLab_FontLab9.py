@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.27"
+BUILD_ID = "2026-12-22.28"
 
 # Persistent diagnostic file: remains available even if FontLab crashes.
 _DIAG_LOG_PATH = os.path.join(
@@ -1650,7 +1650,6 @@ class StrokeLabDialog(QtGui.QDialog):
         if not derived_layer:
             if trace:
                 _diag_log("transfer first glyph: no prepared Thin layer; keep master unchanged")
-            self._discard_all_generated_layers(target_package, glyph_name)
             return None
 
         # Confirm that the prepared service layer contains real contours.
@@ -1670,7 +1669,6 @@ class StrokeLabDialog(QtGui.QDialog):
         if expected_contours <= 0 or expected_nodes <= 0:
             if trace:
                 _diag_log("transfer first glyph: prepared layer is empty; keep master unchanged")
-            self._discard_all_generated_layers(target_package, glyph_name)
             return None
 
         # Keep the conservative protection for composite glyphs. StrokeLab
@@ -1772,32 +1770,13 @@ class StrokeLabDialog(QtGui.QDialog):
                     (glyph_name, expected_contours, expected_nodes, final_contours, final_nodes)
                 )
 
-            # The thin drawing is now the real master outline; temporary
-            # service layers can be removed from the COPY.
+            # Keep the StrokeLab service layers in the copied document as
+            # source/reference layers. Non-master service layers are not
+            # included in normal font export, and avoiding layer deletion here
+            # reduces the number of native mutations during the transfer.
             if trace:
-                _diag_log("transfer first glyph: before removing prepared layer", source_layer_name)
-            glyph.removeLayer(derived_layer)
-            if trace:
-                _diag_log("transfer first glyph: prepared layer removed")
-            if glyph.findLayer(source_layer_name):
-                raise RuntimeError(
-                    "Temporary layer %s could not be removed from %s." %
-                    (source_layer_name, glyph_name)
-                )
-
-            other_layer_name = (
-                "StrokeLab Axes" if source_layer_name == "StrokeLab Thin"
-                else "StrokeLab Thin"
-            )
-            other_layer = glyph.findLayer(other_layer_name)
-            if other_layer:
-                glyph.removeLayer(other_layer)
-                if glyph.findLayer(other_layer_name):
-                    raise RuntimeError(
-                        "Temporary layer %s could not be removed from %s." %
-                        (other_layer_name, glyph_name)
-                    )
-
+                _diag_log("transfer first glyph: keeping helper service layers",
+                          "Thin and Axes layers remain in the copied document")
             try:
                 fl.Update(glyph)
             except Exception as ex:
