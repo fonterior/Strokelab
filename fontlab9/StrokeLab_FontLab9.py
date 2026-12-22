@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 import fontlab as fl
 from PythonQt import QtCore, QtGui
 
-BUILD_ID = "2026-12-22.17"
+BUILD_ID = "2026-12-22.18"
 
 # The native script intentionally has no boolean-path dependency.
 HAVE_PATHOPS = False
@@ -42,6 +42,93 @@ def _member_value(obj, name, default=None):
         return value() if callable(value) else value
     except Exception:
         return default
+
+
+def _clone_font_package(source_package, purpose):
+    """Create and validate an independent FontLab package clone.
+
+    FontLab 9 exposes both the inherited instance clone() and the static
+    flPackage.cloneObject(flObject) API. Some builds return None from the
+    former for an open package, so try cloneObject first and keep clone()
+    as a compatibility fallback.
+    """
+    errors = []
+    clone_calls = []
+
+    try:
+        clone_object_method = getattr(fl.flPackage, "cloneObject", None)
+        if callable(clone_object_method):
+            clone_calls.append(("flPackage.cloneObject", lambda: clone_object_method(source_package)))
+    except Exception as ex:
+        errors.append("resolve flPackage.cloneObject: %s" % ex)
+
+    try:
+        instance_clone = getattr(source_package, "clone", None)
+        if callable(instance_clone):
+            clone_calls.append(("source_package.clone()", instance_clone))
+    except Exception as ex:
+        errors.append("resolve source_package.clone(): %s" % ex)
+
+    source_id = _member_value(source_package, "id", None)
+    source_font = _member_value(source_package, "fgPackage", None)
+    source_names = set()
+    if source_font is not None:
+        try:
+            source_names = set(str(name) for name in
+                               list(_member_value(source_font, "keys", []) or []))
+        except Exception as ex:
+            errors.append("read source glyph names: %s" % ex)
+
+    for method_name, clone_call in clone_calls:
+        try:
+            cloned_object = clone_call()
+            if cloned_object is None:
+                errors.append("%s returned None" % method_name)
+                continue
+
+            try:
+                cloned_package = fl.flPackage(cloned_object)
+            except Exception as wrap_error:
+                errors.append("%s returned an object that flPackage() cannot wrap: %s" %
+                              (method_name, wrap_error))
+                continue
+
+            clone_id = _member_value(cloned_package, "id", None)
+            if source_id not in (None, 0, "") and clone_id not in (None, 0, ""):
+                if int(source_id) == int(clone_id):
+                    errors.append("%s returned the source package, not an independent clone" %
+                                  method_name)
+                    continue
+
+            clone_font = _member_value(cloned_package, "fgPackage", None)
+            if clone_font is None:
+                errors.append("%s produced a package without fgPackage" % method_name)
+                continue
+
+            if source_names:
+                try:
+                    clone_names = set(str(name) for name in
+                                      list(_member_value(clone_font, "keys", []) or []))
+                except Exception as ex:
+                    errors.append("%s: cannot read cloned glyph names: %s" %
+                                  (method_name, ex))
+                    continue
+                if clone_names != source_names:
+                    errors.append(
+                        "%s returned an incomplete glyph set (source %d, clone %d)" %
+                        (method_name, len(source_names), len(clone_names))
+                    )
+                    continue
+
+            return cloned_package
+        except Exception as ex:
+            errors.append("%s raised %s: %s" %
+                          (method_name, type(ex).__name__, ex))
+
+    raise RuntimeError(
+        "FontLab could not create a valid independent copy for %s. Attempts: %s" %
+        (purpose, "; ".join(errors) if errors else "no clone API was available")
+    )
 
 
 def _qt_transform_point(point, transform):
@@ -273,18 +360,12 @@ class FontStore:
         """Return the glyph from a private package clone after native Remove Overlap."""
         if self._overlap_package is None:
             try:
-                cloned_object = self.package.clone()
-            except Exception as ex:
-                raise RuntimeError("Cannot create a private FontLab copy for Remove Overlap: %s" % ex)
-            if cloned_object is None:
-                raise RuntimeError("FontLab returned an empty package clone for Remove Overlap.")
-            self._overlap_package = fl.flPackage(cloned_object)
-            source_id = _member_value(self.package, "id", None)
-            clone_id = _member_value(self._overlap_package, "id", None)
-            if source_id not in (None, 0, "") and clone_id not in (None, 0, ""):
-                if int(source_id) == int(clone_id):
-                    self._overlap_package = None
-                    raise RuntimeError("FontLab package clone is not independent; source font was not touched.")
+                self._overlap_package = _clone_font_package(
+                    self.package, "Remove Overlap"
+                )
+            except Exception:
+                self._overlap_package = None
+                raise
 
         package = self._overlap_package
         try:
@@ -1596,15 +1677,15 @@ class StrokeLabDialog(QtGui.QDialog):
         )
 
         try:
-            # flPackage.clone() is a deep, independent clone of the complete
-            # FontLab package, not a copy of glyph outlines alone.
-            cloned_object = source_package.clone()
-            if cloned_object is None:
-                raise RuntimeError("FontLab returned an empty package clone.")
-            target_package = fl.flPackage(cloned_object)
+            # Clone the complete FontLab package, including masters, layers,
+            # metadata and font data. The helper validates object identity and
+            # the complete glyph-name set before any copy is activated.
+            target_package = _clone_font_package(
+                source_package, "new Thin/Axes font"
+            )
             target_font = _member_value(target_package, "fgPackage", None)
             if target_font is None:
-                raise RuntimeError("Cloned package has no FontGate font.")
+                raise RuntimeError("Validated cloned package has no FontGate font.")
 
             source_names = set(self.store.display_order)
             clone_names = set(str(n) for n in target_font.keys())
